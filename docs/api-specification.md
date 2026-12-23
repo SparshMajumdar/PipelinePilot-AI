@@ -4,7 +4,7 @@ Prefix: `/api`. IDs are opaque UUIDs. List endpoints should add cursor paginatio
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/webhooks/github` | Validate and enqueue GitHub delivery |
+| POST | `/webhooks/github` | Verify HMAC, allowlist repository, and persist completed workflow-run delivery idempotently |
 | GET | `/pipelines` | List runs |
 | GET | `/pipelines/{id}` | Run details and errors |
 | GET | `/investigations` | List investigations |
@@ -16,4 +16,4 @@ Prefix: `/api`. IDs are opaque UUIDs. List endpoints should add cursor paginatio
 | POST | `/remediations/{id}/reject` | Record human rejection |
 | GET | `/dashboard/metrics` | Dashboard aggregates |
 
-Webhook requirements: verify `X-Hub-Signature-256` over raw bytes, deduplicate `X-GitHub-Delivery`, validate event type, and return promptly. Never perform agent work in the webhook request. The initial implementation exposes only `/health`.
+Webhook requirements: verify `X-Hub-Signature-256` over raw bytes, reject bodies larger than 1 MiB, deduplicate `X-GitHub-Delivery`, allowlist the configured repository, and return promptly. Only `workflow_run` events with action `completed` are persisted. The durable inbox stores normalized run metadata and a bounded selected payload; no agent work runs inside the webhook request. The inbox is prepared for asynchronous log retrieval in the next phase.

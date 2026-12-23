@@ -1,7 +1,7 @@
 # Security design
 
 - GitHub App with repository-scoped, least-privilege permissions; separate read and write capabilities.
-- Verify webhook HMAC against raw request bytes; reject replay/duplicate delivery IDs and redact secrets from logs.
+- Verify webhook HMAC against raw request bytes; reject invalid signatures and oversized payloads, deduplicate delivery IDs in PostgreSQL, and enforce the configured repository allowlist.
 - Store secrets outside source control; never expose production credentials to an agent or validation job.
 - Treat code, workflow files, issue text, and logs as hostile input, including prompt injection.
 - Give investigation tools read-only access. Patch writes require an explicit capability and isolated workspace.

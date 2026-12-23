@@ -31,14 +31,16 @@ The frontend is a separate Next.js application. The AI proposes work; determinis
 3. API health: `http://localhost:8000/health`; API docs: `http://localhost:8000/docs`.
 4. Dashboard: `http://localhost:3000`; Grafana: `http://localhost:3001`.
 
-The dashboard currently shows an honest empty state and checks API connectivity. GitHub webhook processing, persistence, Loki ingestion, and agent workflows are roadmap work, not yet implemented.
+The dashboard currently shows an honest empty state and checks API connectivity. The API accepts signed GitHub Actions workflow completion events and stores them in a PostgreSQL inbox. Log retrieval, Loki ingestion, and agent workflows remain on the roadmap.
 
 ## Local development
 
-Backend: from `apps/backend`, create a virtual environment, install `requirements.txt`, then run `uvicorn app.main:app --reload`.
+Backend: from `apps/backend`, create a virtual environment, install `requirements.txt`, run `alembic upgrade head`, then run `uvicorn app.main:app --reload`. Configure `DATABASE_URL`, `GITHUB_WEBHOOK_SECRET`, and `GITHUB_ALLOWED_REPOSITORY` in the root `.env` first.
 
 Frontend: from `apps/frontend`, run `npm ci` then `npm run dev`.
 
 ## Delivery phases
 
 See [implementation roadmap](docs/implementation-roadmap.md). Start with a deterministic CI pipeline for the monitored application, then add integrations and agent capabilities incrementally.
+
+For the webhook setup requirements and current API responses, see [GitHub Actions integration](docs/github-integration.md). Do not configure a GitHub webhook until PipelinePilot is reachable over HTTPS.
