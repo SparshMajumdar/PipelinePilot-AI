@@ -31,5 +31,6 @@ jobs:
           cache: npm
           cache-dependency-path: apps/frontend/package.json
       - run: npm install
+      - run: npm run lint
       - run: npx tsc --noEmit
       - run: npm run build

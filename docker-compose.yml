@@ -27,6 +27,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://pipelinepilot:${POSTGRES_PASSWORD}@postgres:5432/pipelinepilot}
       LOKI_URL: ${LOKI_URL:-http://loki:3100}
+      FRONTEND_ORIGIN: http://localhost:3000
     ports: ["8000:8000"]
     depends_on:
       postgres: { condition: service_healthy }

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import "./globals.css";
 
 export const metadata: Metadata = { title: "PipelinePilot AI", description: "CI/CD failure investigations" };
 

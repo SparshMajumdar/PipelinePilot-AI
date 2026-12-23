@@ -31,13 +31,13 @@ The frontend is a separate Next.js application. The AI proposes work; determinis
 3. API health: `http://localhost:8000/health`; API docs: `http://localhost:8000/docs`.
 4. Dashboard: `http://localhost:3000`; Grafana: `http://localhost:3001`.
 
-The current API and UI are foundation shells. GitHub webhook processing, persistence, Loki ingestion, and agent workflows are roadmap work, not yet implemented.
+The dashboard currently shows an honest empty state and checks API connectivity. GitHub webhook processing, persistence, Loki ingestion, and agent workflows are roadmap work, not yet implemented.
 
 ## Local development
 
 Backend: from `apps/backend`, create a virtual environment, install `requirements.txt`, then run `uvicorn app.main:app --reload`.
 
-Frontend: from `apps/frontend`, run `npm install` then `npm run dev`.
+Frontend: from `apps/frontend`, run `npm ci` then `npm run dev`.
 
 ## Delivery phases
 
