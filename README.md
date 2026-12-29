@@ -31,7 +31,11 @@ The frontend is a separate Next.js application. The AI proposes work; determinis
 3. API health: `http://localhost:8000/health`; API docs: `http://localhost:8000/docs`.
 4. Dashboard: `http://localhost:3000`; Grafana: `http://localhost:3001`.
 
-The dashboard currently shows an honest empty state and checks API connectivity. The API accepts signed GitHub Actions workflow completion events and stores them in a PostgreSQL inbox. Log retrieval, Loki ingestion, and agent workflows remain on the roadmap.
+The dashboard currently shows an honest empty state and checks API connectivity. The API accepts signed GitHub Actions workflow completion events and stores them in a PostgreSQL inbox. GitHub workflow-log retrieval and investigation workflows remain on the roadmap; Alloy currently ships PipelinePilot container logs to Loki.
+
+## Local observability
+
+Prometheus, Loki, Grafana, and Alloy are configured in Compose. See [local observability setup](docs/observability.md) for the data flow, startup steps, and example queries.
 
 ## Local development
 

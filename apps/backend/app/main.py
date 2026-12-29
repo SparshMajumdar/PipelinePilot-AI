@@ -2,6 +2,7 @@ import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from prometheus_fastapi_instrumentator import Instrumentator
 
 from app.api.routes.webhooks import router as webhooks_router
 
@@ -13,6 +14,7 @@ app.add_middleware(
     allow_headers=["Accept"],
 )
 app.include_router(webhooks_router, prefix="/api")
+Instrumentator(excluded_handlers=["/metrics", "/health"]).instrument(app).expose(app, include_in_schema=False)
 
 
 @app.get("/health", tags=["system"])
