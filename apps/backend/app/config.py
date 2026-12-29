@@ -5,7 +5,9 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _config_path = Path(__file__).resolve()
-_repository_env_file = _config_path.parents[3] / ".env" if len(_config_path.parents) > 3 else None
+_backend_dir = _config_path.parents[1]
+_repository_root = _config_path.parents[3] if len(_config_path.parents) > 3 else _backend_dir
+_repository_env_file = _repository_root / ".env" if (_repository_root / ".env").exists() else None
 
 
 class Settings(BaseSettings):
@@ -16,8 +18,37 @@ class Settings(BaseSettings):
     )
 
     database_url: str = "postgresql+psycopg://pipelinepilot:local-development-only@localhost:5432/pipelinepilot"
+    loki_url: str = "http://localhost:3100"
     github_webhook_secret: SecretStr | None = None
     github_allowed_repository: str | None = None
+    github_app_id: str | None = None
+    github_private_key_path: str | None = None
+    github_private_key: SecretStr | None = None
+
+    def resolve_private_key_pem(self) -> str | None:
+        """Load the GitHub App PEM key from inline env or a resolved file path."""
+        if self.github_private_key and self.github_private_key.get_secret_value().strip():
+            return self.github_private_key.get_secret_value().replace("\\n", "\n")
+
+        if not self.github_private_key_path:
+            return None
+
+        raw = Path(self.github_private_key_path.strip())
+        candidates = [
+            raw,
+            _repository_root / raw,
+            _backend_dir / raw,
+            Path("/app/secrets") / raw.name,
+            _backend_dir / "secrets" / raw.name,
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate.read_text(encoding="utf-8")
+        return None
+
+    @property
+    def github_app_configured(self) -> bool:
+        return bool(self.github_app_id and self.github_app_id.strip() and self.resolve_private_key_pem())
 
 
 @lru_cache

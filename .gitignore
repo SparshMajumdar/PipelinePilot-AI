@@ -13,3 +13,4 @@ coverage/
 *.log
 *.pem
 backend/secrets/
+apps/backend/secrets/

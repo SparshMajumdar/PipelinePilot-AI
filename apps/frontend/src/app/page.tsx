@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 type ApiStatus = "checking" | "connected" | "unavailable";
+type FeedState = "loading" | "ready" | "error";
 
 interface HealthResponse {
   status?: string;
@@ -10,17 +11,99 @@ interface HealthResponse {
   version?: string;
 }
 
+interface DashboardMetrics {
+  total_runs: number;
+  failed_runs: number;
+  pending_log_fetches: number;
+  investigations: number | null;
+  awaiting_review: number | null;
+  github_app_configured: boolean;
+  allowed_repository: string | null;
+}
+
+interface PipelineRunSummary {
+  id: string;
+  delivery_id: string;
+  repository_full_name: string;
+  workflow_run_id: number;
+  workflow_name: string;
+  run_number: number | null;
+  head_branch: string;
+  head_sha: string;
+  status: string;
+  conclusion: string | null;
+  html_url: string;
+  log_status: string;
+  log_error: string | null;
+  loki_pushed: boolean;
+  jobs_count: number;
+  failed_jobs_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface PipelineStepSummary {
+  number: number | null;
+  name: string;
+  status: string;
+  conclusion: string | null;
+}
+
+interface PipelineJob {
+  id: string;
+  github_job_id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  html_url: string;
+  started_at: string | null;
+  completed_at: string | null;
+  steps_summary: PipelineStepSummary[];
+  log_status: string;
+  log_excerpt: string | null;
+  loki_stream_label: string | null;
+}
+
+interface PipelineDetail extends PipelineRunSummary {
+  jobs: PipelineJob[];
+}
+
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+
+function conclusionTone(conclusion: string | null): string {
+  const val = (conclusion ?? "").toLowerCase();
+  if (val === "success") return "tone-success";
+  if (["failure", "timed_out", "cancelled", "startup_failure", "action_required"].includes(val)) {
+    return "tone-failure";
+  }
+  if (val === "pending" || val === "fetching" || val === "in_progress") return "tone-pending";
+  return "tone-info";
+}
+
+function logStatusTone(logStatus: string): string {
+  if (logStatus === "fetched") return "tone-success";
+  if (logStatus === "failed") return "tone-failure";
+  if (logStatus === "pending" || logStatus === "fetching" || logStatus === "partial") {
+    return "tone-pending";
+  }
+  return "tone-info";
+}
+
+function formatRelativeTime(iso: string): string {
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return iso;
+  const diffSec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  return new Date(parsed).toLocaleDateString();
+}
 
 function OrbitTraceEmblem() {
   return (
-    <svg
-      width="34"
-      height="34"
-      viewBox="0 0 36 36"
-      fill="none"
-      aria-hidden="true"
-    >
+    <svg width="34" height="34" viewBox="0 0 36 36" fill="none" aria-hidden="true">
       <ellipse
         cx="18"
         cy="18"
@@ -185,9 +268,42 @@ export default function Home() {
   const [apiStatus, setApiStatus] = useState<ApiStatus>("checking");
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [apiInfo, setApiInfo] = useState<{ service: string; version: string } | null>(null);
+
+  const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
+  const [runs, setRuns] = useState<PipelineRunSummary[]>([]);
+  const [feedState, setFeedState] = useState<FeedState>("loading");
+
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedDetail, setSelectedDetail] = useState<PipelineDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [syncingRunId, setSyncingRunId] = useState<string | null>(null);
+
   const controllerRef = useRef<AbortController | null>(null);
 
-  const checkHealth = useCallback(() => {
+  const loadRunDetail = useCallback(async (pipelineId: string, signal?: AbortSignal) => {
+    setDetailLoading(true);
+    try {
+      const resp = await fetch(`${apiBase}/api/pipelines/${pipelineId}`, {
+        signal,
+        headers: { Accept: "application/json" },
+      });
+      if (!resp.ok) throw new Error("Failed to load run details");
+      const detail = (await resp.json()) as PipelineDetail;
+      if (!signal?.aborted) {
+        setSelectedDetail(detail);
+      }
+    } catch {
+      if (!signal?.aborted) {
+        setSelectedDetail(null);
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setDetailLoading(false);
+      }
+    }
+  }, []);
+
+  const refreshConsole = useCallback(() => {
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -206,20 +322,53 @@ export default function Home() {
         }
         return response.json() as Promise<HealthResponse>;
       })
-      .then((body) => {
+      .then(async (body) => {
         if (controller.signal.aborted) return;
         const elapsed = Math.max(1, Math.round(performance.now() - startedAt));
-        if (body.status === "ok") {
-          setApiStatus("connected");
-          setLatencyMs(elapsed);
-          setApiInfo({
-            service: body.service ?? "pipelinepilot-api",
-            version: body.version ?? "0.1.0",
-          });
-        } else {
+        if (body.status !== "ok") {
           setApiStatus("unavailable");
           setLatencyMs(null);
           setApiInfo(null);
+          setFeedState("error");
+          return;
+        }
+
+        setApiStatus("connected");
+        setLatencyMs(elapsed);
+        setApiInfo({
+          service: body.service ?? "pipelinepilot-api",
+          version: body.version ?? "0.1.0",
+        });
+
+        try {
+          const [metricsResp, runsResp] = await Promise.all([
+            fetch(`${apiBase}/api/dashboard/metrics`, {
+              signal: controller.signal,
+              headers: { Accept: "application/json" },
+            }),
+            fetch(`${apiBase}/api/pipelines?limit=20`, {
+              signal: controller.signal,
+              headers: { Accept: "application/json" },
+            }),
+          ]);
+          if (controller.signal.aborted) return;
+          if (!metricsResp.ok || !runsResp.ok) {
+            setFeedState("error");
+            return;
+          }
+          const metricsData = (await metricsResp.json()) as DashboardMetrics;
+          const runsData = (await runsResp.json()) as { items: PipelineRunSummary[]; total: number };
+          setMetrics(metricsData);
+          setRuns(runsData.items);
+          setFeedState("ready");
+
+          if (selectedRunId) {
+            void loadRunDetail(selectedRunId, controller.signal);
+          }
+        } catch {
+          if (!controller.signal.aborted) {
+            setFeedState("error");
+          }
         }
       })
       .catch(() => {
@@ -227,24 +376,56 @@ export default function Home() {
         setApiStatus("unavailable");
         setLatencyMs(null);
         setApiInfo(null);
+        setFeedState("error");
       })
       .finally(() => {
         window.clearTimeout(timeout);
       });
-  }, []);
+  }, [loadRunDetail, selectedRunId]);
 
   useEffect(() => {
-    checkHealth();
+    refreshConsole();
     return () => {
       controllerRef.current?.abort();
     };
-  }, [checkHealth]);
+  }, [refreshConsole]);
+
+  const handleSelectRun = (runId: string) => {
+    if (selectedRunId === runId) {
+      setSelectedRunId(null);
+      setSelectedDetail(null);
+      return;
+    }
+    setSelectedRunId(runId);
+    void loadRunDetail(runId);
+  };
+
+  const handleSyncRun = async (runId: string) => {
+    setSyncingRunId(runId);
+    try {
+      const resp = await fetch(`${apiBase}/api/pipelines/${runId}/sync`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok) {
+        window.setTimeout(() => {
+          refreshConsole();
+        }, 1200);
+      }
+    } finally {
+      setSyncingRunId(null);
+    }
+  };
 
   const statusText = {
     checking: "Checking API",
     connected: "API connected",
     unavailable: "API unavailable",
   }[apiStatus];
+
+  const hasRuns = (metrics?.total_runs ?? 0) > 0;
+  const githubAppReady = Boolean(metrics?.github_app_configured);
+  const monitoredRepo = metrics?.allowed_repository ?? "Escalation Desk";
 
   const pipelineStages = [
     {
@@ -258,8 +439,8 @@ export default function Home() {
       num: "02",
       title: "Log ingestion",
       detail: "GitHub App job log retrieval and Loki stream indexing.",
-      badge: "Soon",
-      state: "planned",
+      badge: githubAppReady ? "Ready" : "Soon",
+      state: githubAppReady ? "ready" : "planned",
     },
     {
       num: "03",
@@ -307,7 +488,7 @@ export default function Home() {
             </span>
             <div className="workspace-meta">
               <strong>Escalation Desk</strong>
-              <span>GitHub Actions · Node.js</span>
+              <span>{monitoredRepo}</span>
             </div>
           </div>
         </div>
@@ -377,7 +558,7 @@ export default function Home() {
               /
             </span>
             <strong>Overview</strong>
-            <span className="crumb-repo">Escalation Desk</span>
+            <span className="crumb-repo">{monitoredRepo}</span>
           </div>
 
           <div className="topbar-controls">
@@ -396,12 +577,12 @@ export default function Home() {
             <button
               type="button"
               className="recheck-btn"
-              onClick={checkHealth}
+              onClick={refreshConsole}
               disabled={apiStatus === "checking"}
-              aria-label="Re-check API health"
+              aria-label="Re-check API health and refresh runs"
             >
               <IconRefresh />
-              <span>Re-check</span>
+              <span>Refresh</span>
             </button>
           </div>
         </header>
@@ -415,8 +596,8 @@ export default function Home() {
               </div>
               <h1>CI failure triage console</h1>
               <p className="page-subtitle">
-                Deterministic webhook ingestion, evidence-backed failure investigations, and
-                human-reviewed remediations for Escalation Desk.
+                Deterministic webhook ingestion, GitHub Actions job logs, and human-reviewed
+                remediations for Escalation Desk.
               </p>
             </div>
 
@@ -428,8 +609,8 @@ export default function Home() {
                 aria-describedby="repo-connect-note"
               >
                 <IconLock />
-                Connect repository
-                <span className="soon-chip">Soon</span>
+                {githubAppReady ? "GitHub App active" : "Connect repository"}
+                <span className="soon-chip">{githubAppReady ? "Scoped" : "Soon"}</span>
               </button>
             </div>
           </section>
@@ -441,14 +622,13 @@ export default function Home() {
                   <OrbitTraceEmblem />
                 </div>
                 <div>
-                  <div className="kicker-row">Control plane · Phase 2 in progress</div>
+                  <div className="kicker-row">Control plane · Phase 2 GitHub integration</div>
                   <h2 id="architecture-title">
                     Evidence first, isolated validation, human merge authority
                   </h2>
                   <p id="repo-connect-note">
-                    Signed <code>workflow_run</code> webhooks are accepted and deduplicated in
-                    PostgreSQL. GitHub App authentication and job log retrieval are the next
-                    integration step before repository connection unlocks.
+                    Signed <code>workflow_run</code> webhooks are verified, deduplicated in
+                    PostgreSQL, and queued for GitHub App job metadata and failed-log ingestion.
                   </p>
                 </div>
               </div>
@@ -463,10 +643,12 @@ export default function Home() {
                   <span className="endpoint-value">POST /api/webhooks/github</span>
                 </div>
                 <div className="endpoint-row">
-                  <span className="endpoint-label">Health status</span>
+                  <span className="endpoint-label">GitHub App auth</span>
                   <span className="endpoint-value">
-                    {apiStatus === "connected"
-                      ? `200 OK · ${latencyMs ?? "—"} ms`
+                    {metrics
+                      ? metrics.github_app_configured
+                        ? "Configured"
+                        : "Not configured"
                       : statusText}
                   </span>
                 </div>
@@ -500,7 +682,11 @@ export default function Home() {
           <section aria-label="Pipeline metrics">
             <div className="section-header">
               <h2>Run health</h2>
-              <span className="section-meta">Awaiting first connected delivery</span>
+              <span className="section-meta">
+                {hasRuns
+                  ? `${metrics?.total_runs} deliveries recorded`
+                  : "Awaiting first connected delivery"}
+              </span>
             </div>
 
             <div className="metric-grid">
@@ -511,8 +697,8 @@ export default function Home() {
                     <IconWorkflow />
                   </span>
                 </div>
-                <div className="metric-value" aria-label="No pipeline runs recorded yet">
-                  —
+                <div className="metric-value">
+                  {hasRuns ? metrics?.total_runs : "—"}
                 </div>
                 <div className="metric-caption">
                   Completed GitHub Actions runs recorded in the inbox
@@ -526,11 +712,11 @@ export default function Home() {
                     <IconAlert />
                   </span>
                 </div>
-                <div className="metric-value" aria-label="No failed runs recorded yet">
-                  —
+                <div className="metric-value">
+                  {hasRuns ? metrics?.failed_runs : "—"}
                 </div>
                 <div className="metric-caption">
-                  Failures queued for log retrieval and classification
+                  Failures queued for job log retrieval and triage
                 </div>
               </article>
 
@@ -541,8 +727,8 @@ export default function Home() {
                     <IconSearch />
                   </span>
                 </div>
-                <div className="metric-value" aria-label="No investigations recorded yet">
-                  —
+                <div className="metric-value">
+                  {metrics?.investigations ?? "—"}
                 </div>
                 <div className="metric-caption">
                   Diagnoses grounded in workflow logs and code evidence
@@ -556,8 +742,8 @@ export default function Home() {
                     <IconShieldCheck />
                   </span>
                 </div>
-                <div className="metric-value" aria-label="No remediations awaiting review">
-                  —
+                <div className="metric-value">
+                  {metrics?.awaiting_review ?? "—"}
                 </div>
                 <div className="metric-caption">
                   Validated patch proposals requiring engineer sign-off
@@ -571,7 +757,7 @@ export default function Home() {
               <div className="panel-header">
                 <div className="panel-title-group">
                   <h2 id="activity-title">Recent pipeline activity</h2>
-                  <p>Normalized workflow_run deliveries for Escalation Desk</p>
+                  <p>Normalized workflow_run deliveries for {monitoredRepo}</p>
                 </div>
                 <span className="listener-badge">
                   <span
@@ -595,27 +781,82 @@ export default function Home() {
               <div className="table-header-row" aria-hidden="true">
                 <span>Workflow / Run</span>
                 <span>Branch &amp; SHA</span>
-                <span>Stage</span>
-                <span>Status</span>
+                <span>Conclusion</span>
+                <span>Log ingestion</span>
               </div>
 
-              <div className="activity-empty">
-                <div className="empty-icon-box" aria-hidden="true">
-                  <IconWorkflow />
+              {feedState === "loading" ? (
+                <div className="activity-empty">
+                  <strong>Loading pipeline runs...</strong>
+                  <p>Querying stored GitHub Actions deliveries from {apiBase}.</p>
                 </div>
-                <strong>No workflow deliveries received yet</strong>
-                <p>
-                  Once GitHub delivers a signed <code>workflow_run</code> completion event over
-                  HTTPS, run metadata and investigation state will appear here.
-                </p>
-                <div className="empty-endpoint-hint">
-                  {apiStatus === "connected"
-                    ? `Health endpoint verified at ${apiBase}/health`
-                    : apiStatus === "checking"
-                      ? `Probing ${apiBase}/health (4s read-only timeout)...`
-                      : `Start the FastAPI backend at ${apiBase} to enable local connectivity`}
+              ) : feedState === "error" ? (
+                <div className="activity-empty">
+                  <strong>Unable to load pipeline runs</strong>
+                  <p>
+                    Check that the FastAPI backend and PostgreSQL database are reachable at{" "}
+                    <code>{apiBase}</code>.
+                  </p>
                 </div>
-              </div>
+              ) : runs.length === 0 ? (
+                <div className="activity-empty">
+                  <div className="empty-icon-box" aria-hidden="true">
+                    <IconWorkflow />
+                  </div>
+                  <strong>No workflow deliveries received yet</strong>
+                  <p>
+                    Once GitHub delivers a signed <code>workflow_run</code> completion event over
+                    HTTPS, run metadata and job logs will appear here.
+                  </p>
+                  <div className="empty-endpoint-hint">
+                    Health verified at {apiBase}/health
+                    {latencyMs !== null ? ` (${latencyMs} ms)` : ""}
+                  </div>
+                </div>
+              ) : (
+                <div className="runs-list">
+                  {runs.map((run) => (
+                    <button
+                      key={run.id}
+                      type="button"
+                      className={`run-row ${selectedRunId === run.id ? "selected" : ""}`}
+                      onClick={() => handleSelectRun(run.id)}
+                    >
+                      <div className="run-primary">
+                        <strong>{run.workflow_name}</strong>
+                        <span>
+                          #{run.run_number ?? run.workflow_run_id} · {formatRelativeTime(run.created_at)}
+                        </span>
+                      </div>
+
+                      <div className="run-branch">
+                        <code>{run.head_branch}</code>
+                        <span>{run.head_sha.slice(0, 7)}</span>
+                      </div>
+
+                      <div className="run-stage-meta">
+                        <span className={`status-badge ${conclusionTone(run.conclusion)}`}>
+                          {run.conclusion ?? run.status}
+                        </span>
+                        <span className="run-stage-sub">
+                          {run.jobs_count > 0
+                            ? `${run.failed_jobs_count}/${run.jobs_count} jobs failed`
+                            : "Jobs pending"}
+                        </span>
+                      </div>
+
+                      <div className="run-stage-meta">
+                        <span className={`status-badge ${logStatusTone(run.log_status)}`}>
+                          {run.log_status}
+                        </span>
+                        <span className="run-stage-sub">
+                          {run.loki_pushed ? "Indexed in Loki" : "PostgreSQL metadata"}
+                        </span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <aside className="panel-card" aria-labelledby="guardrails-title">
@@ -657,9 +898,10 @@ export default function Home() {
                     <IconLock />
                   </span>
                   <div className="guardrail-copy">
-                    <strong>Isolated sandbox validation</strong>
+                    <strong>Bounded log ingestion</strong>
                     <span>
-                      Proposed fixes will execute only allowlisted checks with bounded resources.
+                      Job logs are capped at 2 MiB per job, stripped of ANSI escapes, and treated
+                      as untrusted input.
                     </span>
                   </div>
                 </li>
@@ -678,6 +920,143 @@ export default function Home() {
               </ul>
             </aside>
           </section>
+
+          {selectedRunId ? (
+            <section className="run-detail-panel" aria-label="Selected pipeline run details">
+              <div className="detail-header">
+                <div className="detail-title">
+                  <h3>
+                    {selectedDetail
+                      ? `${selectedDetail.workflow_name} (#${
+                          selectedDetail.run_number ?? selectedDetail.workflow_run_id
+                        })`
+                      : "Loading run details..."}
+                  </h3>
+                  <span>
+                    {selectedDetail
+                      ? `Delivery ${selectedDetail.delivery_id} · ${selectedDetail.head_branch}@${selectedDetail.head_sha.slice(0, 7)}`
+                      : `Run ${selectedRunId}`}
+                  </span>
+                </div>
+
+                <div className="detail-actions">
+                  {selectedDetail ? (
+                    <a
+                      className="action-link"
+                      href={selectedDetail.html_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Open on GitHub
+                    </a>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="action-btn"
+                    disabled={!githubAppReady || syncingRunId === selectedRunId}
+                    onClick={() => void handleSyncRun(selectedRunId)}
+                  >
+                    <IconRefresh />
+                    {syncingRunId === selectedRunId ? "Syncing..." : "Re-sync jobs"}
+                  </button>
+                  <button
+                    type="button"
+                    className="action-btn"
+                    onClick={() => {
+                      setSelectedRunId(null);
+                      setSelectedDetail(null);
+                    }}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+
+              <div className="detail-body">
+                {detailLoading && !selectedDetail ? (
+                  <p>Loading workflow jobs and log excerpts...</p>
+                ) : !selectedDetail ? (
+                  <div className="detail-alert">
+                    Unable to load job details for this pipeline run.
+                  </div>
+                ) : (
+                  <>
+                    {selectedDetail.log_error ? (
+                      <div className="detail-alert">
+                        <strong>Log ingestion notice:</strong> {selectedDetail.log_error}
+                      </div>
+                    ) : null}
+
+                    {selectedDetail.jobs.length === 0 ? (
+                      <p>
+                        No jobs recorded yet for this run (status:{" "}
+                        <code>{selectedDetail.log_status}</code>).
+                      </p>
+                    ) : (
+                      <div className="jobs-stack">
+                        {selectedDetail.jobs.map((job) => (
+                          <article key={job.id} className="job-card">
+                            <div className="job-card-head">
+                              <div className="job-card-title">
+                                <span
+                                  className={`status-badge ${conclusionTone(
+                                    job.conclusion ?? job.status
+                                  )}`}
+                                >
+                                  {job.conclusion ?? job.status}
+                                </span>
+                                <strong>{job.name}</strong>
+                              </div>
+
+                              <div className="job-meta-tags">
+                                <span>logs: {job.log_status}</span>
+                                {job.loki_stream_label ? <span>· Loki</span> : null}
+                                {job.html_url ? (
+                                  <a
+                                    href={job.html_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    GitHub job ↗
+                                  </a>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            {job.steps_summary.length > 0 ? (
+                              <div className="steps-strip">
+                                {job.steps_summary.map((step, idx) => (
+                                  <span
+                                    key={`${job.id}-step-${step.number ?? idx}`}
+                                    className={`step-chip ${
+                                      step.conclusion === "failure" ? "step-failed" : ""
+                                    }`}
+                                  >
+                                    {step.number ? `${step.number}. ` : ""}
+                                    {step.name} ({step.conclusion ?? step.status})
+                                  </span>
+                                ))}
+                              </div>
+                            ) : null}
+
+                            {job.log_excerpt ? (
+                              <div className="log-viewer-wrap">
+                                <div className="log-viewer-label">
+                                  <span>Untrusted workflow log excerpt (bounded)</span>
+                                  <span>{job.loki_stream_label ?? "PostgreSQL excerpt"}</span>
+                                </div>
+                                <pre className="log-pre">{job.log_excerpt}</pre>
+                              </div>
+                            ) : null}
+                          </article>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </section>
+          ) : null}
 
           <footer className="page-footer">
             <span>

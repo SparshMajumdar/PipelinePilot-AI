@@ -5,8 +5,9 @@ This file records shared interface behavior. Visual tokens and layout direction 
 ## Current dashboard states
 - API connection starts as “Checking API”, then becomes “API connected” or “API unavailable” in a polite live status region.
 - Health checks are read-only and time out after four seconds. Leaving the page aborts the request.
-- Empty metrics use an em dash and explanatory text. They never imply a zero count or fabricated data.
-- Repository connection is unavailable until GitHub integration exists. Planned sections are labeled “Soon” and are not interactive links.
+- Empty metrics use an em dash and explanatory text. They never imply a zero count or fabricated data. Unimplemented metrics (`Investigations`, `Awaiting review`) remain em dashes until those phases exist.
+- Repository connection stays disabled until automated repository installation flows are added; GitHub App readiness is reported from `/api/dashboard/metrics`. Planned sections are labeled “Soon” and are not interactive links.
+- Run and job log excerpts returned by `/api/pipelines/{id}` are treated as untrusted text and displayed in escaped monospace containers.
 - Human approval remains required for repository changes; the dashboard must not imply automatic merge or deployment.
 
 ## Shared behavior as the product grows

@@ -14,17 +14,17 @@ Core principle: **AI proposes; deterministic policy and humans approve.** Never 
 
 ## 2. Current Implementation Status
 
-The project is currently in **Phase 0 (Foundation) / Phase 2 (GitHub integration in progress)** per [docs/implementation-roadmap.md](docs/implementation-roadmap.md).
+The project has completed **Phase 2 (GitHub integration)** per [docs/implementation-roadmap.md](docs/implementation-roadmap.md).
 
 | Component | Status | Details |
 | --- | --- | --- |
-| **Backend (`apps/backend`)** | Implemented (core) | FastAPI app with `/health`, Prometheus `/metrics`, and `POST /api/webhooks/github`. |
-| **Database & Migrations** | Implemented (initial) | Async SQLAlchemy + Alembic with `webhook_deliveries` table (`0001_create_webhook_deliveries.py`). |
-| **Frontend (`apps/frontend`)** | Shell implemented | Next.js 15 / React 19 dashboard shell. Shows honest empty state and polls `GET /health`. |
+| **Backend (`apps/backend`)** | Implemented (Phase 2) | FastAPI app with `/health`, `/metrics`, `POST /api/webhooks/github`, `GET /api/pipelines`, `GET /api/pipelines/{id}`, `POST /api/pipelines/{id}/sync`, and `GET /api/dashboard/metrics`. |
+| **Database & Migrations** | Implemented | Async SQLAlchemy + Alembic (`0001_webhook_inbox`, `0002_pipeline_runs_and_jobs`) with `webhook_deliveries`, `pipeline_runs`, and `pipeline_jobs`. |
+| **Frontend (`apps/frontend`)** | Operations Console | Next.js 15 / React 19 console connected to `/health`, `/api/dashboard/metrics`, `/api/pipelines`, `/api/pipelines/{id}`, and `/api/pipelines/{id}/sync`. |
 | **Observability (`infrastructure/`)** | Configured | Docker Compose stack for Loki, Grafana Alloy, Prometheus, and Grafana with provisioning. |
 | **Agent Engine (`agent-engine/`)** | Planned (not yet created) | Reserved boundary for LangGraph orchestration, typed state, nodes, and read-only tools. |
 | **Background Services (`services/`)** | Planned (not yet created) | Reserved boundary for background log/event processing and queue workers. |
-| **GitHub App / Log Retrieval** | Planned | Webhook ingestion works, but GitHub App auth and workflow/job log fetching are not built yet. |
+| **GitHub App & Log Retrieval** | Implemented | RS256 App JWT auth, installation token exchange, job listing, 2 MiB-capped failed-log fetch, bounded excerpts, and Loki push. |
 
 ---
 
