@@ -62,7 +62,7 @@ services:
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_ALLOWED_REPOSITORY: ${GITHUB_ALLOWED_REPOSITORY:-}
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
-      GITHUB_PRIVATE_KEY_PATH: ${GITHUB_PRIVATE_KEY_PATH:-}
+      GITHUB_PRIVATE_KEY_PATH: ${GITHUB_PRIVATE_KEY_PATH:-/app/secrets/pipelinepilot.pem}
     volumes:
       - ./apps/backend/secrets:/app/secrets:ro
     ports: ["8000:8000"]
