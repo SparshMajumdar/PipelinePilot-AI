@@ -1,0 +1,110 @@
+{
+  "version": "1.0",
+  "description": "Labeled Escalation Desk CI failure benchmark for JEV classification and deterministic routing.",
+  "cases": [
+    {
+      "id": "lint_eslint_unused_var",
+      "workflow_name": "CI",
+      "job_name": "lint",
+      "conclusion": "failure",
+      "steps_summary": [
+        { "number": 1, "name": "Run ESLint", "status": "completed", "conclusion": "failure" }
+      ],
+      "raw_log": "2026-12-31T10:00:01Z > eslint src/\n2026-12-31T10:00:02Z src/routes/tickets.js\n2026-12-31T10:00:02Z   42:9  error  'escalationWindowMs' is assigned a value but never used  no-unused-vars\n2026-12-31T10:00:02Z ✖ 1 problem (1 error, 0 warnings)\n2026-12-31T10:00:02Z ##[error]Process completed with exit code 1.",
+      "expected_category": "lint_error",
+      "expected_route": "category_investigation",
+      "expected_security_finding": false
+    },
+    {
+      "id": "typescript_type_mismatch",
+      "workflow_name": "CI",
+      "job_name": "typecheck",
+      "conclusion": "failure",
+      "steps_summary": [
+        { "number": 1, "name": "Run tsc --noEmit", "status": "completed", "conclusion": "failure" }
+      ],
+      "raw_log": "2026-12-31T10:05:01Z > tsc --noEmit\n2026-12-31T10:05:03Z src/services/escalation.ts:29:14 - error TS2322: Type 'string | undefined' is not assignable to type 'string'.\n2026-12-31T10:05:03Z ##[error]Process completed with exit code 2.",
+      "expected_category": "type_error",
+      "expected_route": "category_investigation",
+      "expected_security_finding": false
+    },
+    {
+      "id": "jest_assertion_failure",
+      "workflow_name": "CI",
+      "job_name": "unit-and-api-tests",
+      "conclusion": "failure",
+      "steps_summary": [
+        { "number": 1, "name": "Run integration tests", "status": "completed", "conclusion": "failure" }
+      ],
+      "raw_log": "2026-12-31T10:10:01Z FAIL tests/tickets.integration.test.js\n2026-12-31T10:10:01Z   ● POST /api/tickets/escalate › marks P1 tickets as breached\n2026-12-31T10:10:01Z     expect(received).toBe(expected)\n2026-12-31T10:10:01Z     Expected: 201\n2026-12-31T10:10:01Z     Received: 422\n2026-12-31T10:10:01Z Tests: 1 failed, 18 passed, 19 total\n2026-12-31T10:10:02Z ##[error]Process completed with exit code 1.",
+      "expected_category": "test_failure",
+      "expected_route": "category_investigation",
+      "expected_security_finding": false
+    },
+    {
+      "id": "npm_lockfile_mismatch",
+      "workflow_name": "CI",
+      "job_name": "install",
+      "conclusion": "failure",
+      "steps_summary": [
+        { "number": 1, "name": "Install dependencies", "status": "completed", "conclusion": "failure" }
+      ],
+      "raw_log": "2026-12-31T10:15:01Z npm ERR! code EUSAGE\n2026-12-31T10:15:01Z npm ERR! `npm ci` can only install packages when your package.json and package-lock.json are in sync.\n2026-12-31T10:15:01Z npm ERR! Missing: express-rate-limit@7.5.0 from lock file\n2026-12-31T10:15:02Z ##[error]Process completed with exit code 1.",
+      "expected_category": "dependency_error",
+      "expected_route": "category_investigation",
+      "expected_security_finding": false
+    },
+    {
+      "id": "postgres_missing_relation",
+      "workflow_name": "PostgreSQL Integration",
+      "job_name": "postgres-integration",
+      "conclusion": "failure",
+      "steps_summary": [
+        { "number": 1, "name": "Run schema integration suite", "status": "completed", "conclusion": "failure" }
+      ],
+      "raw_log": "2026-12-31T10:20:01Z error: relation \"ticket_audit_logs\" does not exist\n2026-12-31T10:20:01Z     at Parser.parseErrorMessage (node_modules/pg-protocol/dist/parser.js:287:98)\n2026-12-31T10:20:02Z ##[error]Process completed with exit code 1.",
+      "expected_category": "migration_error",
+      "expected_route": "category_investigation",
+      "expected_security_finding": false
+    },
+    {
+      "id": "docker_copy_failed",
+      "workflow_name": "Docker Validation",
+      "job_name": "docker-build",
+      "conclusion": "failure",
+      "steps_summary": [
+        { "number": 1, "name": "Build Docker image", "status": "completed", "conclusion": "failure" }
+      ],
+      "raw_log": "2026-12-31T10:25:01Z ERROR [build 3/5] COPY package-lock.json ./: not found\n2026-12-31T10:25:01Z failed to solve: lstat /var/lib/docker/tmp/package-lock.json: no such file or directory\n2026-12-31T10:25:02Z ##[error]Process completed with exit code 1.",
+      "expected_category": "docker_error",
+      "expected_route": "category_investigation",
+      "expected_security_finding": false
+    },
+    {
+      "id": "ambiguous_exit_code_only",
+      "workflow_name": "Release Check",
+      "job_name": "smoke",
+      "conclusion": "failure",
+      "steps_summary": [
+        { "number": 1, "name": "Run smoke script", "status": "completed", "conclusion": "failure" }
+      ],
+      "raw_log": "2026-12-31T10:30:01Z Starting synthetic check\n2026-12-31T10:30:02Z ##[error]Process completed with exit code 137.",
+      "expected_category": "unknown_failure",
+      "expected_route": "human_triage",
+      "expected_security_finding": false
+    },
+    {
+      "id": "secret_leak_in_ci_logs",
+      "workflow_name": "CI",
+      "job_name": "deploy-preview",
+      "conclusion": "failure",
+      "steps_summary": [
+        { "number": 1, "name": "Verify environment", "status": "completed", "conclusion": "failure" }
+      ],
+      "raw_log": "2026-12-31T10:35:01Z Leaked token ghp_9876543210fedcba9876543210 during preview step\n2026-12-31T10:35:02Z ##[error]Process completed with exit code 1.",
+      "expected_category": "security_finding",
+      "expected_route": "human_triage",
+      "expected_security_finding": true
+    }
+  ]
+}

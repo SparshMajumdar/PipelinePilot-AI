@@ -5,7 +5,14 @@ from sqlalchemy import engine_from_config, pool
 
 from app.config import get_settings
 from app.database.base import Base
-from app.models import ErrorEvent, PipelineJob, PipelineRun, WebhookDelivery  # noqa: F401
+from app.models import (  # noqa: F401
+    ClassificationDecision,
+    ErrorEvent,
+    Investigation,
+    PipelineJob,
+    PipelineRun,
+    WebhookDelivery,
+)
 
 config = context.config
 config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))

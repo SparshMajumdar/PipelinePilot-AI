@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     github_private_key: SecretStr | None = None
     log_retention_days: int = 14
     event_retention_days: int = 30
+    openai_api_key: SecretStr | None = None
+    openai_model: str = "gpt-4.1-mini"
+    jev_classifier_provider: str = "deterministic"
+    jev_high_confidence_threshold: float = 0.80
+    jev_medium_confidence_threshold: float = 0.50
 
     def resolve_private_key_pem(self) -> str | None:
         """Load the GitHub App PEM key from inline env or a resolved file path."""

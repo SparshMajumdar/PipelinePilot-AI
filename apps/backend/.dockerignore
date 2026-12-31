@@ -1,0 +1,24 @@
+# Local virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Secrets & local environment files (mounted at runtime, never baked into image)
+secrets/
+*.pem
+.env
+.env.*
+
+# Tests & IDE files
+tests/
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db

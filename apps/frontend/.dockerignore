@@ -1,0 +1,22 @@
+# Dependencies & build outputs (installed/built inside container)
+node_modules/
+.next/
+out/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local env, logs & caches
+.env
+.env.*
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.eslintcache
+
+# VCS & IDE files
+.git/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

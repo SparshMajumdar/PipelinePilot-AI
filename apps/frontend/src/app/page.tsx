@@ -4,6 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 type ApiStatus = "checking" | "connected" | "unavailable";
 type FeedState = "loading" | "ready" | "error";
+type ActiveTab = "overview" | "runs" | "investigations";
+type RunFilter = "all" | "failed" | "success";
+type RouteFilter = "all" | "category_investigation" | "general_investigation" | "human_triage";
 
 interface HealthResponse {
   status?: string;
@@ -18,6 +21,11 @@ interface DashboardMetrics {
   error_events_count: number;
   investigations: number | null;
   awaiting_review: number | null;
+  routing_breakdown?: {
+    category_investigation: number;
+    general_investigation: number;
+    human_triage: number;
+  };
   github_app_configured: boolean;
   allowed_repository: string | null;
 }
@@ -40,6 +48,38 @@ interface PipelineRunSummary {
   jobs_count: number;
   failed_jobs_count: number;
   error_events_count: number;
+  route: string | null;
+  classified_category: string | null;
+  classification_confidence: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ClassificationDecision {
+  id: string;
+  pipeline_run_id: string;
+  provider: string;
+  category: string;
+  confidence: number;
+  security_finding: boolean;
+  route: string;
+  routing_reason: string;
+  rationale: string;
+  evidence_event_ids: string[];
+  policy_snapshot: Record<string, number>;
+  created_at: string;
+  updated_at: string;
+}
+
+interface InvestigationRecord {
+  id: string;
+  pipeline_run_id: string;
+  classification_id: string;
+  state: string;
+  route: string;
+  category: string;
+  confidence: number;
+  hypothesis: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -86,6 +126,8 @@ interface PipelineJob {
 interface PipelineDetail extends PipelineRunSummary {
   jobs: PipelineJob[];
   error_events: ErrorEventRecord[];
+  classification: ClassificationDecision | null;
+  investigation: InvestigationRecord | null;
 }
 
 interface FixtureInfo {
@@ -102,14 +144,41 @@ interface JobLogStream {
   notice: string | null;
 }
 
+interface BenchmarkReport {
+  provider: string;
+  total_cases: number;
+  passed_cases: number;
+  category_accuracy: number;
+  route_accuracy: number;
+  mean_confidence: number;
+  high_threshold: number;
+  medium_threshold: number;
+  results: Array<{
+    case_id: string;
+    expected_category: string;
+    actual_category: string;
+    expected_route: string;
+    actual_route: string;
+    expected_security_finding: boolean;
+    actual_security_finding: boolean;
+    confidence: number;
+    passed: boolean;
+  }>;
+}
+
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+const FAILED_SET = new Set([
+  "failure",
+  "timed_out",
+  "cancelled",
+  "startup_failure",
+  "action_required",
+]);
 
 function conclusionTone(conclusion: string | null): string {
   const val = (conclusion ?? "").toLowerCase();
   if (val === "success") return "tone-success";
-  if (["failure", "timed_out", "cancelled", "startup_failure", "action_required"].includes(val)) {
-    return "tone-failure";
-  }
+  if (FAILED_SET.has(val)) return "tone-failure";
   if (val === "pending" || val === "fetching" || val === "in_progress") return "tone-pending";
   return "tone-info";
 }
@@ -120,6 +189,13 @@ function logStatusTone(logStatus: string): string {
   if (logStatus === "pending" || logStatus === "fetching" || logStatus === "partial") {
     return "tone-pending";
   }
+  return "tone-info";
+}
+
+function routeTone(route: string | null): string {
+  if (route === "category_investigation") return "tone-success";
+  if (route === "general_investigation") return "tone-pending";
+  if (route === "human_triage") return "tone-failure";
   return "tone-info";
 }
 
@@ -299,12 +375,17 @@ function IconLock() {
 }
 
 export default function Home() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
+  const [runFilter, setRunFilter] = useState<RunFilter>("all");
+  const [routeFilter, setRouteFilter] = useState<RouteFilter>("all");
+
   const [apiStatus, setApiStatus] = useState<ApiStatus>("checking");
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [apiInfo, setApiInfo] = useState<{ service: string; version: string } | null>(null);
 
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [runs, setRuns] = useState<PipelineRunSummary[]>([]);
+  const [investigations, setInvestigations] = useState<InvestigationRecord[]>([]);
   const [fixtures, setFixtures] = useState<FixtureInfo[]>([]);
   const [selectedFixture, setSelectedFixture] = useState<string>("");
   const [replaying, setReplaying] = useState(false);
@@ -314,8 +395,12 @@ export default function Home() {
   const [selectedDetail, setSelectedDetail] = useState<PipelineDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [syncingRunId, setSyncingRunId] = useState<string | null>(null);
+  const [reclassifyingId, setReclassifyingId] = useState<string | null>(null);
   const [jobStreams, setJobStreams] = useState<Record<string, JobLogStream>>({});
   const [loadingJobStreamId, setLoadingJobStreamId] = useState<string | null>(null);
+
+  const [benchmark, setBenchmark] = useState<BenchmarkReport | null>(null);
+  const [benchmarkLoading, setBenchmarkLoading] = useState(false);
 
   const controllerRef = useRef<AbortController | null>(null);
 
@@ -380,12 +465,16 @@ export default function Home() {
         });
 
         try {
-          const [metricsResp, runsResp, fixturesResp] = await Promise.all([
+          const [metricsResp, runsResp, invResp, fixturesResp] = await Promise.all([
             fetch(`${apiBase}/api/dashboard/metrics`, {
               signal: controller.signal,
               headers: { Accept: "application/json" },
             }),
-            fetch(`${apiBase}/api/pipelines?limit=20`, {
+            fetch(`${apiBase}/api/pipelines?limit=50`, {
+              signal: controller.signal,
+              headers: { Accept: "application/json" },
+            }),
+            fetch(`${apiBase}/api/investigations?limit=50`, {
               signal: controller.signal,
               headers: { Accept: "application/json" },
             }),
@@ -403,6 +492,15 @@ export default function Home() {
           const runsData = (await runsResp.json()) as { items: PipelineRunSummary[]; total: number };
           setMetrics(metricsData);
           setRuns(runsData.items);
+
+          if (invResp.ok) {
+            const invData = (await invResp.json()) as {
+              items: InvestigationRecord[];
+              total: number;
+            };
+            setInvestigations(invData.items);
+          }
+
           if (fixturesResp.ok) {
             const fixturesData = (await fixturesResp.json()) as { items: FixtureInfo[] };
             setFixtures(fixturesData.items);
@@ -451,6 +549,12 @@ export default function Home() {
     void loadRunDetail(runId);
   };
 
+  const handleOpenInvestigationRun = (pipelineRunId: string) => {
+    setSelectedRunId(pipelineRunId);
+    setJobStreams({});
+    void loadRunDetail(pipelineRunId);
+  };
+
   const handleSyncRun = async (runId: string) => {
     setSyncingRunId(runId);
     try {
@@ -465,6 +569,22 @@ export default function Home() {
       }
     } finally {
       setSyncingRunId(null);
+    }
+  };
+
+  const handleReclassify = async (runId: string) => {
+    setReclassifyingId(runId);
+    try {
+      const resp = await fetch(`${apiBase}/api/pipelines/${runId}/classify`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok) {
+        refreshConsole();
+        void loadRunDetail(runId);
+      }
+    } finally {
+      setReclassifyingId(null);
     }
   };
 
@@ -503,6 +623,24 @@ export default function Home() {
     }
   };
 
+  const handleRunBenchmark = async () => {
+    if (benchmark) {
+      setBenchmark(null);
+      return;
+    }
+    setBenchmarkLoading(true);
+    try {
+      const resp = await fetch(`${apiBase}/api/classification/benchmark`, {
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok) {
+        setBenchmark((await resp.json()) as BenchmarkReport);
+      }
+    } finally {
+      setBenchmarkLoading(false);
+    }
+  };
+
   const statusText = {
     checking: "Checking API",
     connected: "API connected",
@@ -512,6 +650,27 @@ export default function Home() {
   const hasRuns = (metrics?.total_runs ?? 0) > 0;
   const githubAppReady = Boolean(metrics?.github_app_configured);
   const monitoredRepo = metrics?.allowed_repository ?? "Escalation Desk";
+
+  const filteredRuns = runs.filter((run) => {
+    if (runFilter === "failed") {
+      return FAILED_SET.has((run.conclusion ?? "").toLowerCase());
+    }
+    if (runFilter === "success") {
+      return (run.conclusion ?? "").toLowerCase() === "success";
+    }
+    return true;
+  });
+
+  const filteredInvestigations = investigations.filter((inv) => {
+    if (routeFilter === "all") return true;
+    return inv.route === routeFilter;
+  });
+
+  const breadcrumbLabel = {
+    overview: "Overview",
+    runs: "Pipeline runs",
+    investigations: "Investigations",
+  }[activeTab];
 
   const pipelineStages = [
     {
@@ -537,24 +696,289 @@ export default function Home() {
     },
     {
       num: "04",
-      title: "Triage & sandbox",
-      detail: "JEV classification, LangGraph diagnosis, and isolated checks.",
-      badge: "Soon",
-      state: "planned",
+      title: "Classify & route",
+      detail: "JEV classifier interface with deterministic threshold routing.",
+      badge: "Ready",
+      state: "ready",
     },
     {
       num: "05",
       title: "Human gate",
-      detail: "Explicit engineer review required before opening a draft PR.",
+      detail: "LangGraph diagnosis, sandbox check, and approval before PR.",
       badge: "Policy",
       state: "gate",
     },
   ] as const;
 
+  const renderRunDetailPanel = () => {
+    if (!selectedRunId) return null;
+    return (
+      <section className="run-detail-panel" aria-label="Selected pipeline run details">
+        <div className="detail-header">
+          <div className="detail-title">
+            <h3>
+              {selectedDetail
+                ? `${selectedDetail.workflow_name} (#${
+                    selectedDetail.run_number ?? selectedDetail.workflow_run_id
+                  })`
+                : "Loading run details..."}
+            </h3>
+            <span>
+              {selectedDetail
+                ? `Delivery ${selectedDetail.delivery_id} · ${
+                    selectedDetail.head_branch
+                  }@${selectedDetail.head_sha.slice(0, 7)}`
+                : `Run ${selectedRunId}`}
+            </span>
+          </div>
+
+          <div className="detail-actions">
+            {selectedDetail ? (
+              <a
+                className="action-link"
+                href={selectedDetail.html_url}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open on GitHub
+              </a>
+            ) : null}
+            {selectedDetail && selectedDetail.conclusion !== "success" ? (
+              <button
+                type="button"
+                className="action-btn"
+                disabled={reclassifyingId === selectedRunId}
+                onClick={() => void handleReclassify(selectedRunId)}
+              >
+                {reclassifyingId === selectedRunId ? "Classifying..." : "Re-classify"}
+              </button>
+            ) : null}
+            {selectedDetail && !selectedDetail.delivery_id.startsWith("fixture-") ? (
+              <button
+                type="button"
+                className="action-btn"
+                disabled={!githubAppReady || syncingRunId === selectedRunId}
+                onClick={() => void handleSyncRun(selectedRunId)}
+              >
+                <IconRefresh />
+                {syncingRunId === selectedRunId ? "Syncing..." : "Re-sync jobs"}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="action-btn"
+              onClick={() => {
+                setSelectedRunId(null);
+                setSelectedDetail(null);
+              }}
+            >
+              Close
+            </button>
+          </div>
+        </div>
+
+        <div className="detail-body">
+          {detailLoading && !selectedDetail ? (
+            <p>Loading workflow jobs, classification decision, and log excerpts...</p>
+          ) : !selectedDetail ? (
+            <div className="detail-alert">
+              Unable to load job details for this pipeline run.
+            </div>
+          ) : (
+            <>
+              {selectedDetail.log_error ? (
+                <div className="detail-alert">
+                  <strong>Log ingestion notice:</strong> {selectedDetail.log_error}
+                </div>
+              ) : null}
+
+              {selectedDetail.classification ? (
+                <div
+                  className={`classification-card ${
+                    selectedDetail.classification.route === "human_triage"
+                      ? "route-triage"
+                      : selectedDetail.classification.route === "general_investigation"
+                        ? "route-general"
+                        : ""
+                  }`}
+                >
+                  <div className="classification-head">
+                    <div className="event-badges">
+                      <span
+                        className={`status-badge ${routeTone(selectedDetail.classification.route)}`}
+                      >
+                        route: {selectedDetail.classification.route}
+                      </span>
+                      <span className="event-category">
+                        {selectedDetail.classification.category}
+                      </span>
+                      <span className="event-confidence">
+                        confidence {Math.round(selectedDetail.classification.confidence * 100)}%
+                      </span>
+                      {selectedDetail.classification.security_finding ? (
+                        <span className="status-badge tone-failure">security_finding</span>
+                      ) : null}
+                    </div>
+                    <span className="classification-meta">
+                      {selectedDetail.classification.provider}
+                      {selectedDetail.investigation
+                        ? ` · state: ${selectedDetail.investigation.state}`
+                        : ""}
+                    </span>
+                  </div>
+
+                  <p className="classification-rationale">
+                    {selectedDetail.classification.rationale}
+                  </p>
+                  <p className="classification-policy">
+                    Policy: {selectedDetail.classification.routing_reason}
+                  </p>
+                </div>
+              ) : null}
+
+              {selectedDetail.error_events.length > 0 ? (
+                <div className="events-section">
+                  <h4 className="events-section-title">
+                    Extracted error events ({selectedDetail.error_events.length})
+                  </h4>
+                  {selectedDetail.error_events.map((ev) => (
+                    <article key={ev.id} className="event-card">
+                      <div className="event-card-top">
+                        <div className="event-badges">
+                          <span className="event-category">{ev.category}</span>
+                          <span className="event-confidence">
+                            confidence {Math.round(ev.confidence * 100)}%
+                          </span>
+                          {ev.failed_step ? (
+                            <span className="event-confidence">step: {ev.failed_step}</span>
+                          ) : null}
+                        </div>
+                        <span className="event-fingerprint">fp:{ev.fingerprint.slice(0, 12)}</span>
+                      </div>
+
+                      <div className="event-title">{ev.title}</div>
+
+                      <div className="event-tags">
+                        {Object.entries(ev.metadata_tags).map(([k, v]) => (
+                          <span key={k} className="event-tag">
+                            {k}={String(v)}
+                          </span>
+                        ))}
+                        {ev.loki_reference ? (
+                          <span className="event-tag">loki={ev.loki_reference}</span>
+                        ) : null}
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              ) : null}
+
+              {selectedDetail.jobs.length === 0 ? (
+                <p>
+                  No jobs recorded yet for this run (status:{" "}
+                  <code>{selectedDetail.log_status}</code>).
+                </p>
+              ) : (
+                <div className="jobs-stack">
+                  {selectedDetail.jobs.map((job) => {
+                    const loadedStream = jobStreams[job.id];
+                    return (
+                      <article key={job.id} className="job-card">
+                        <div className="job-card-head">
+                          <div className="job-card-title">
+                            <span
+                              className={`status-badge ${conclusionTone(
+                                job.conclusion ?? job.status
+                              )}`}
+                            >
+                              {job.conclusion ?? job.status}
+                            </span>
+                            <strong>{job.name}</strong>
+                          </div>
+
+                          <div className="job-meta-tags">
+                            <span>logs: {job.log_status}</span>
+                            {job.loki_stream_label ? (
+                              <button
+                                type="button"
+                                className="action-btn"
+                                disabled={loadingJobStreamId === job.id}
+                                onClick={() =>
+                                  void handleLoadLokiStream(selectedDetail.id, job.id)
+                                }
+                              >
+                                {loadingJobStreamId === job.id
+                                  ? "Querying Loki..."
+                                  : loadedStream
+                                    ? `Stream (${loadedStream.source})`
+                                    : "Query Loki stream"}
+                              </button>
+                            ) : null}
+                            {job.html_url ? (
+                              <a href={job.html_url} target="_blank" rel="noopener noreferrer">
+                                GitHub job ↗
+                              </a>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {job.steps_summary.length > 0 ? (
+                          <div className="steps-strip">
+                            {job.steps_summary.map((step, idx) => (
+                              <span
+                                key={`${job.id}-step-${step.number ?? idx}`}
+                                className={`step-chip ${
+                                  step.conclusion === "failure" ? "step-failed" : ""
+                                }`}
+                              >
+                                {step.number ? `${step.number}. ` : ""}
+                                {step.name} ({step.conclusion ?? step.status})
+                              </span>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {loadedStream ? (
+                          <div className="log-viewer-wrap">
+                            <div className="log-viewer-label">
+                              <span>
+                                Normalized log stream ({loadedStream.source}) — untrusted input
+                              </span>
+                              <span>{loadedStream.lines.length} lines</span>
+                            </div>
+                            <pre className="log-pre">{loadedStream.lines.join("\n")}</pre>
+                          </div>
+                        ) : job.log_excerpt ? (
+                          <div className="log-viewer-wrap">
+                            <div className="log-viewer-label">
+                              <span>Untrusted workflow log excerpt (redacted, bounded)</span>
+                              <span>{job.loki_stream_label ?? "PostgreSQL excerpt"}</span>
+                            </div>
+                            <pre className="log-pre">{job.log_excerpt}</pre>
+                          </div>
+                        ) : null}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </section>
+    );
+  };
+
   return (
     <main className="app-shell">
       <aside className="sidebar" aria-label="Primary navigation">
-        <a className="brand" href="#overview" aria-label="PipelinePilot AI overview">
+        <button
+          type="button"
+          className="brand"
+          onClick={() => setActiveTab("overview")}
+          aria-label="PipelinePilot AI overview"
+          style={{ border: 0, background: "transparent", cursor: "pointer", textAlign: "left" }}
+        >
           <span className="brand-mark">
             <BrandMark />
           </span>
@@ -564,7 +988,7 @@ export default function Home() {
             </span>
             <span className="brand-tag">OPS CONSOLE</span>
           </span>
-        </a>
+        </button>
 
         <div className="rail-section rail-section-workspace">
           <span className="rail-label">Monitored workload</span>
@@ -582,26 +1006,46 @@ export default function Home() {
         <div className="rail-section">
           <span className="rail-label">Navigation</span>
           <nav className="nav-list" aria-label="Workspace">
-            <a className="nav-item nav-active" href="#overview" aria-current="page">
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "overview" ? "nav-active" : ""}`}
+              aria-current={activeTab === "overview" ? "page" : undefined}
+              onClick={() => setActiveTab("overview")}
+            >
               <span className="nav-icon">
                 <IconGrid />
               </span>
               Overview
-            </a>
-            <span className="nav-item nav-disabled">
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "runs" ? "nav-active" : ""}`}
+              aria-current={activeTab === "runs" ? "page" : undefined}
+              onClick={() => setActiveTab("runs")}
+            >
               <span className="nav-icon">
                 <IconWorkflow />
               </span>
               Pipeline runs
-              <span className="nav-badge">Soon</span>
-            </span>
-            <span className="nav-item nav-disabled">
+              {hasRuns ? <span className="nav-count">{metrics?.total_runs}</span> : null}
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "investigations" ? "nav-active" : ""}`}
+              aria-current={activeTab === "investigations" ? "page" : undefined}
+              onClick={() => setActiveTab("investigations")}
+            >
               <span className="nav-icon">
                 <IconSearch />
               </span>
               Investigations
-              <span className="nav-badge">Soon</span>
-            </span>
+              {metrics?.investigations ? (
+                <span className="nav-count">{metrics.investigations}</span>
+              ) : null}
+            </button>
+
             <span className="nav-item nav-disabled">
               <span className="nav-icon">
                 <IconShieldCheck />
@@ -643,7 +1087,7 @@ export default function Home() {
             <span className="crumb-sep" aria-hidden="true">
               /
             </span>
-            <strong>Overview</strong>
+            <strong>{breadcrumbLabel}</strong>
             <span className="crumb-repo">{monitoredRepo}</span>
           </div>
 
@@ -674,575 +1118,753 @@ export default function Home() {
         </header>
 
         <div className="page-content">
-          <section className="page-header">
-            <div>
-              <div className="eyebrow">
-                <span className="eyebrow-pip" aria-hidden="true" />
-                Delivery observability
-              </div>
-              <h1>CI failure triage console</h1>
-              <p className="page-subtitle">
-                Deterministic webhook ingestion, normalized error event extraction, and
-                human-reviewed remediations for Escalation Desk.
-              </p>
-            </div>
-
-            <div className="header-actions">
-              <button
-                className="connect-button"
-                type="button"
-                disabled
-                aria-describedby="repo-connect-note"
-              >
-                <IconLock />
-                {githubAppReady ? "GitHub App active" : "Connect repository"}
-                <span className="soon-chip">{githubAppReady ? "Scoped" : "Soon"}</span>
-              </button>
-            </div>
-          </section>
-
-          <section className="architecture-card" aria-labelledby="architecture-title">
-            <div className="architecture-top">
-              <div className="architecture-intro">
-                <div className="orbit-emblem">
-                  <OrbitTraceEmblem />
-                </div>
+          {activeTab === "overview" ? (
+            <>
+              <section className="page-header">
                 <div>
-                  <div className="kicker-row">Control plane · Phase 3 logs &amp; events</div>
-                  <h2 id="architecture-title">
-                    Evidence first, isolated validation, human merge authority
-                  </h2>
-                  <p id="repo-connect-note">
-                    Completed <code>workflow_run</code> events are ingested via GitHub App,
-                    redacted and indexed in Loki (14-day retention), and normalized into
-                    structured <code>error_events</code>.
+                  <div className="eyebrow">
+                    <span className="eyebrow-pip" aria-hidden="true" />
+                    Delivery observability
+                  </div>
+                  <h1>CI failure triage console</h1>
+                  <p className="page-subtitle">
+                    Deterministic webhook ingestion, JEV failure classification, policy routing, and
+                    human-reviewed remediations for Escalation Desk.
                   </p>
                 </div>
-              </div>
 
-              <div className="endpoint-box" aria-label="Backend endpoint diagnostics">
-                <div className="endpoint-row">
-                  <span className="endpoint-label">API origin</span>
-                  <span className="endpoint-value">{apiBase}</span>
-                </div>
-                <div className="endpoint-row">
-                  <span className="endpoint-label">Extracted events</span>
-                  <span className="endpoint-value">
-                    {hasRuns ? `${metrics?.error_events_count ?? 0} stored` : "—"}
-                  </span>
-                </div>
-                <div className="endpoint-row">
-                  <span className="endpoint-label">GitHub App auth</span>
-                  <span className="endpoint-value">
-                    {metrics
-                      ? metrics.github_app_configured
-                        ? "Configured"
-                        : "Not configured"
-                      : statusText}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div className="pipeline-rail" role="list" aria-label="Troubleshooting pipeline stages">
-              {pipelineStages.map((stage) => (
-                <div
-                  key={stage.num}
-                  role="listitem"
-                  className={`stage-step ${
-                    stage.state === "ready"
-                      ? "stage-ready"
-                      : stage.state === "gate"
-                        ? "stage-gate"
-                        : ""
-                  }`}
-                >
-                  <div className="stage-head">
-                    <span className="stage-num">{stage.num}</span>
-                    <span className="stage-pill">{stage.badge}</span>
-                  </div>
-                  <strong>{stage.title}</strong>
-                  <p>{stage.detail}</p>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section aria-label="Pipeline metrics">
-            <div className="section-header">
-              <h2>Run health</h2>
-              <span className="section-meta">
-                {hasRuns
-                  ? `${metrics?.total_runs} deliveries · ${metrics?.error_events_count ?? 0} error events`
-                  : "Awaiting first connected delivery"}
-              </span>
-            </div>
-
-            <div className="metric-grid">
-              <article className="metric-card">
-                <div className="metric-top">
-                  <span className="metric-label">Pipeline runs</span>
-                  <span className="metric-badge badge-blue" aria-hidden="true">
-                    <IconWorkflow />
-                  </span>
-                </div>
-                <div className="metric-value">{hasRuns ? metrics?.total_runs : "—"}</div>
-                <div className="metric-caption">
-                  Completed GitHub Actions runs recorded in the inbox
-                </div>
-              </article>
-
-              <article className="metric-card tone-danger">
-                <div className="metric-top">
-                  <span className="metric-label">Failed runs</span>
-                  <span className="metric-badge badge-danger" aria-hidden="true">
-                    <IconAlert />
-                  </span>
-                </div>
-                <div className="metric-value">{hasRuns ? metrics?.failed_runs : "—"}</div>
-                <div className="metric-caption">
-                  Failures with normalized error event extraction
-                </div>
-              </article>
-
-              <article className="metric-card tone-violet">
-                <div className="metric-top">
-                  <span className="metric-label">Investigations</span>
-                  <span className="metric-badge badge-violet" aria-hidden="true">
-                    <IconSearch />
-                  </span>
-                </div>
-                <div className="metric-value">{metrics?.investigations ?? "—"}</div>
-                <div className="metric-caption">
-                  Diagnoses grounded in workflow logs and code evidence
-                </div>
-              </article>
-
-              <article className="metric-card tone-amber">
-                <div className="metric-top">
-                  <span className="metric-label">Awaiting review</span>
-                  <span className="metric-badge badge-amber" aria-hidden="true">
-                    <IconShieldCheck />
-                  </span>
-                </div>
-                <div className="metric-value">{metrics?.awaiting_review ?? "—"}</div>
-                <div className="metric-caption">
-                  Validated patch proposals requiring engineer sign-off
-                </div>
-              </article>
-            </div>
-          </section>
-
-          <section className="workspace-grid" aria-label="Activity and guardrails">
-            <div className="panel-card" aria-labelledby="activity-title">
-              <div className="panel-header">
-                <div className="panel-title-group">
-                  <h2 id="activity-title">Recent pipeline activity</h2>
-                  <p>Normalized workflow_run deliveries for {monitoredRepo}</p>
-                </div>
-                <span className="listener-badge">
-                  <span
-                    className={`listener-dot ${
-                      apiStatus === "connected"
-                        ? "online"
-                        : apiStatus === "unavailable"
-                          ? "offline"
-                          : ""
-                    }`}
-                    aria-hidden="true"
-                  />
-                  {apiStatus === "connected"
-                    ? "Inbox online"
-                    : apiStatus === "checking"
-                      ? "Checking API"
-                      : "API unreachable"}
-                </span>
-              </div>
-
-              {fixtures.length > 0 ? (
-                <div className="fixture-bar">
-                  <span className="fixture-bar-label">Replayable failure fixtures:</span>
-                  <div className="fixture-controls">
-                    <select
-                      aria-label="Select replayable failure fixture"
-                      className="fixture-select"
-                      value={selectedFixture}
-                      onChange={(e) => setSelectedFixture(e.target.value)}
-                    >
-                      {fixtures.map((f) => (
-                        <option key={f.name} value={f.name}>
-                          {f.name} — {f.workflow_name}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      className="action-btn"
-                      disabled={replaying || !selectedFixture}
-                      onClick={() => void handleReplayFixture()}
-                    >
-                      {replaying ? "Replaying..." : "Replay fixture"}
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
-              <div className="table-header-row" aria-hidden="true">
-                <span>Workflow / Run</span>
-                <span>Branch &amp; SHA</span>
-                <span>Conclusion</span>
-                <span>Logs &amp; Events</span>
-              </div>
-
-              {feedState === "loading" ? (
-                <div className="activity-empty">
-                  <strong>Loading pipeline runs...</strong>
-                  <p>Querying stored GitHub Actions deliveries from {apiBase}.</p>
-                </div>
-              ) : feedState === "error" ? (
-                <div className="activity-empty">
-                  <strong>Unable to load pipeline runs</strong>
-                  <p>
-                    Check that the FastAPI backend and PostgreSQL database are reachable at{" "}
-                    <code>{apiBase}</code>.
-                  </p>
-                </div>
-              ) : runs.length === 0 ? (
-                <div className="activity-empty">
-                  <div className="empty-icon-box" aria-hidden="true">
-                    <IconWorkflow />
-                  </div>
-                  <strong>No workflow deliveries received yet</strong>
-                  <p>
-                    Trigger a GitHub Actions workflow or replay a built-in fixture above to inspect
-                    normalized logs and extracted error events.
-                  </p>
-                  <div className="empty-endpoint-hint">
-                    Health verified at {apiBase}/health
-                    {latencyMs !== null ? ` (${latencyMs} ms)` : ""}
-                  </div>
-                </div>
-              ) : (
-                <div className="runs-list">
-                  {runs.map((run) => (
-                    <button
-                      key={run.id}
-                      type="button"
-                      className={`run-row ${selectedRunId === run.id ? "selected" : ""}`}
-                      onClick={() => handleSelectRun(run.id)}
-                    >
-                      <div className="run-primary">
-                        <strong>{run.workflow_name}</strong>
-                        <span>
-                          #{run.run_number ?? run.workflow_run_id} ·{" "}
-                          {formatRelativeTime(run.created_at)}
-                        </span>
-                      </div>
-
-                      <div className="run-branch">
-                        <code>{run.head_branch}</code>
-                        <span>{run.head_sha.slice(0, 7)}</span>
-                      </div>
-
-                      <div className="run-stage-meta">
-                        <span className={`status-badge ${conclusionTone(run.conclusion)}`}>
-                          {run.conclusion ?? run.status}
-                        </span>
-                        <span className="run-stage-sub">
-                          {run.jobs_count > 0
-                            ? `${run.failed_jobs_count}/${run.jobs_count} jobs failed`
-                            : "Jobs pending"}
-                        </span>
-                      </div>
-
-                      <div className="run-stage-meta">
-                        <span className={`status-badge ${logStatusTone(run.log_status)}`}>
-                          {run.log_status}
-                          {run.error_events_count > 0
-                            ? ` · ${run.error_events_count} evt`
-                            : ""}
-                        </span>
-                        <span className="run-stage-sub">
-                          {run.loki_pushed ? "Indexed in Loki" : "PostgreSQL metadata"}
-                        </span>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <aside className="panel-card" aria-labelledby="guardrails-title">
-              <div className="panel-header">
-                <div className="panel-title-group">
-                  <h2 id="guardrails-title">Operational guardrails</h2>
-                  <p>Deterministic controls enforced outside the LLM</p>
-                </div>
-              </div>
-
-              <ul className="guardrails-list">
-                <li className="guardrail-item">
-                  <span className="guardrail-marker" aria-hidden="true">
-                    <IconCheck />
-                  </span>
-                  <div className="guardrail-copy">
-                    <strong>Secret redaction &amp; normalization</strong>
-                    <span>
-                      GitHub tokens, Bearer headers, and DB passwords are scrubbed before Loki or
-                      PostgreSQL persistence.
-                    </span>
-                  </div>
-                </li>
-
-                <li className="guardrail-item">
-                  <span className="guardrail-marker" aria-hidden="true">
-                    <IconCheck />
-                  </span>
-                  <div className="guardrail-copy">
-                    <strong>Deterministic error extraction</strong>
-                    <span>
-                      CI logs are parsed into typed, fingerprinted error events without model
-                      execution.
-                    </span>
-                  </div>
-                </li>
-
-                <li className="guardrail-item">
-                  <span className="guardrail-marker" aria-hidden="true">
-                    <IconCheck />
-                  </span>
-                  <div className="guardrail-copy">
-                    <strong>Bounded retention rules</strong>
-                    <span>
-                      Loki enforces 14-day retention via compactor; PostgreSQL excerpts and events
-                      support deterministic purge policies.
-                    </span>
-                  </div>
-                </li>
-
-                <li className="guardrail-item">
-                  <span className="guardrail-marker pending" aria-hidden="true">
-                    <IconLock />
-                  </span>
-                  <div className="guardrail-copy">
-                    <strong>Human merge authority</strong>
-                    <span>
-                      No autonomous merges or deployments. Engineers review evidence and draft PRs.
-                    </span>
-                  </div>
-                </li>
-              </ul>
-            </aside>
-          </section>
-
-          {selectedRunId ? (
-            <section className="run-detail-panel" aria-label="Selected pipeline run details">
-              <div className="detail-header">
-                <div className="detail-title">
-                  <h3>
-                    {selectedDetail
-                      ? `${selectedDetail.workflow_name} (#${
-                          selectedDetail.run_number ?? selectedDetail.workflow_run_id
-                        })`
-                      : "Loading run details..."}
-                  </h3>
-                  <span>
-                    {selectedDetail
-                      ? `Delivery ${selectedDetail.delivery_id} · ${
-                          selectedDetail.head_branch
-                        }@${selectedDetail.head_sha.slice(0, 7)}`
-                      : `Run ${selectedRunId}`}
-                  </span>
-                </div>
-
-                <div className="detail-actions">
-                  {selectedDetail ? (
-                    <a
-                      className="action-link"
-                      href={selectedDetail.html_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Open on GitHub
-                    </a>
-                  ) : null}
-                  {selectedDetail && !selectedDetail.delivery_id.startsWith("fixture-") ? (
-                    <button
-                      type="button"
-                      className="action-btn"
-                      disabled={!githubAppReady || syncingRunId === selectedRunId}
-                      onClick={() => void handleSyncRun(selectedRunId)}
-                    >
-                      <IconRefresh />
-                      {syncingRunId === selectedRunId ? "Syncing..." : "Re-sync jobs"}
-                    </button>
-                  ) : null}
+                <div className="header-actions">
                   <button
                     type="button"
                     className="action-btn"
-                    onClick={() => {
-                      setSelectedRunId(null);
-                      setSelectedDetail(null);
-                    }}
+                    disabled={apiStatus !== "connected" || benchmarkLoading}
+                    onClick={() => void handleRunBenchmark()}
                   >
-                    Close
+                    {benchmarkLoading
+                      ? "Running benchmark..."
+                      : benchmark
+                        ? "Hide JEV benchmark"
+                        : "Run JEV benchmark"}
+                  </button>
+
+                  <button
+                    className="connect-button"
+                    type="button"
+                    disabled
+                    aria-describedby="repo-connect-note"
+                  >
+                    <IconLock />
+                    {githubAppReady ? "GitHub App active" : "Connect repository"}
+                    <span className="soon-chip">{githubAppReady ? "Scoped" : "Soon"}</span>
                   </button>
                 </div>
-              </div>
+              </section>
 
-              <div className="detail-body">
-                {detailLoading && !selectedDetail ? (
-                  <p>Loading workflow jobs, extracted events, and log excerpts...</p>
-                ) : !selectedDetail ? (
-                  <div className="detail-alert">
-                    Unable to load job details for this pipeline run.
+              {benchmark ? (
+                <section className="benchmark-panel" aria-label="JEV labeled fixture benchmark">
+                  <div className="panel-header">
+                    <div className="panel-title-group">
+                      <h2>JEV Labeled Fixture Benchmark ({benchmark.provider})</h2>
+                      <p>
+                        Thresholds: high &ge; {benchmark.high_threshold.toFixed(2)}, medium &ge;{" "}
+                        {benchmark.medium_threshold.toFixed(2)}
+                      </p>
+                    </div>
+                    <div className="benchmark-summary">
+                      <span className="status-badge tone-success">
+                        {benchmark.passed_cases}/{benchmark.total_cases} passed
+                      </span>
+                      <span>Cat acc: {Math.round(benchmark.category_accuracy * 100)}%</span>
+                      <span>Route acc: {Math.round(benchmark.route_accuracy * 100)}%</span>
+                    </div>
+                  </div>
+                  <table className="benchmark-table">
+                    <thead>
+                      <tr>
+                        <th>Case</th>
+                        <th>Expected Category</th>
+                        <th>Actual Category</th>
+                        <th>Expected Route</th>
+                        <th>Actual Route</th>
+                        <th>Confidence</th>
+                        <th>Result</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {benchmark.results.map((r) => (
+                        <tr key={r.case_id}>
+                          <td>{r.case_id}</td>
+                          <td>{r.expected_category}</td>
+                          <td>{r.actual_category}</td>
+                          <td>{r.expected_route}</td>
+                          <td>{r.actual_route}</td>
+                          <td>{Math.round(r.confidence * 100)}%</td>
+                          <td>
+                            <span
+                              className={`status-badge ${r.passed ? "tone-success" : "tone-failure"}`}
+                            >
+                              {r.passed ? "pass" : "fail"}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              ) : null}
+
+              <section className="architecture-card" aria-labelledby="architecture-title">
+                <div className="architecture-top">
+                  <div className="architecture-intro">
+                    <div className="orbit-emblem">
+                      <OrbitTraceEmblem />
+                    </div>
+                    <div>
+                      <div className="kicker-row">
+                        Control plane · Phase 4 classification &amp; routing
+                      </div>
+                      <h2 id="architecture-title">
+                        Evidence first, deterministic routing, human merge authority
+                      </h2>
+                      <p id="repo-connect-note">
+                        Extracted <code>error_events</code> are scored by the JEV classifier and
+                        routed deterministically by confidence thresholds and security policy gates.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="endpoint-box" aria-label="Backend endpoint diagnostics">
+                    <div className="endpoint-row">
+                      <span className="endpoint-label">API origin</span>
+                      <span className="endpoint-value">{apiBase}</span>
+                    </div>
+                    <div className="endpoint-row">
+                      <span className="endpoint-label">Routing breakdown</span>
+                      <span className="endpoint-value">
+                        {metrics?.routing_breakdown
+                          ? `cat:${metrics.routing_breakdown.category_investigation} · gen:${metrics.routing_breakdown.general_investigation} · triage:${metrics.routing_breakdown.human_triage}`
+                          : "—"}
+                      </span>
+                    </div>
+                    <div className="endpoint-row">
+                      <span className="endpoint-label">GitHub App auth</span>
+                      <span className="endpoint-value">
+                        {metrics
+                          ? metrics.github_app_configured
+                            ? "Configured"
+                            : "Not configured"
+                          : statusText}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className="pipeline-rail"
+                  role="list"
+                  aria-label="Troubleshooting pipeline stages"
+                >
+                  {pipelineStages.map((stage) => (
+                    <div
+                      key={stage.num}
+                      role="listitem"
+                      className={`stage-step ${
+                        stage.state === "ready"
+                          ? "stage-ready"
+                          : stage.state === "gate"
+                            ? "stage-gate"
+                            : ""
+                      }`}
+                    >
+                      <div className="stage-head">
+                        <span className="stage-num">{stage.num}</span>
+                        <span className="stage-pill">{stage.badge}</span>
+                      </div>
+                      <strong>{stage.title}</strong>
+                      <p>{stage.detail}</p>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <section aria-label="Pipeline metrics">
+                <div className="section-header">
+                  <h2>Run health</h2>
+                  <span className="section-meta">
+                    {hasRuns
+                      ? `${metrics?.total_runs} deliveries · ${
+                          metrics?.error_events_count ?? 0
+                        } error events`
+                      : "Awaiting first connected delivery"}
+                  </span>
+                </div>
+
+                <div className="metric-grid">
+                  <article className="metric-card">
+                    <div className="metric-top">
+                      <span className="metric-label">Pipeline runs</span>
+                      <span className="metric-badge badge-blue" aria-hidden="true">
+                        <IconWorkflow />
+                      </span>
+                    </div>
+                    <div className="metric-value">{hasRuns ? metrics?.total_runs : "—"}</div>
+                    <div className="metric-caption">
+                      Completed GitHub Actions runs recorded in the inbox
+                    </div>
+                  </article>
+
+                  <article className="metric-card tone-danger">
+                    <div className="metric-top">
+                      <span className="metric-label">Failed runs</span>
+                      <span className="metric-badge badge-danger" aria-hidden="true">
+                        <IconAlert />
+                      </span>
+                    </div>
+                    <div className="metric-value">{hasRuns ? metrics?.failed_runs : "—"}</div>
+                    <div className="metric-caption">
+                      Failures with normalized error event extraction
+                    </div>
+                  </article>
+
+                  <article className="metric-card tone-violet">
+                    <div className="metric-top">
+                      <span className="metric-label">Investigations</span>
+                      <span className="metric-badge badge-violet" aria-hidden="true">
+                        <IconSearch />
+                      </span>
+                    </div>
+                    <div className="metric-value">{metrics?.investigations ?? "—"}</div>
+                    <div className="metric-caption">
+                      Classified and routed failures ready for investigation
+                    </div>
+                  </article>
+
+                  <article className="metric-card tone-amber">
+                    <div className="metric-top">
+                      <span className="metric-label">Awaiting review</span>
+                      <span className="metric-badge badge-amber" aria-hidden="true">
+                        <IconShieldCheck />
+                      </span>
+                    </div>
+                    <div className="metric-value">{metrics?.awaiting_review ?? "—"}</div>
+                    <div className="metric-caption">
+                      Validated patch proposals requiring engineer sign-off
+                    </div>
+                  </article>
+                </div>
+              </section>
+
+              <section className="workspace-grid" aria-label="Activity and guardrails">
+                <div className="panel-card" aria-labelledby="activity-title">
+                  <div className="panel-header">
+                    <div className="panel-title-group">
+                      <h2 id="activity-title">Recent pipeline activity</h2>
+                      <p>Normalized workflow_run deliveries for {monitoredRepo}</p>
+                    </div>
+                    <span className="listener-badge">
+                      <span
+                        className={`listener-dot ${
+                          apiStatus === "connected"
+                            ? "online"
+                            : apiStatus === "unavailable"
+                              ? "offline"
+                              : ""
+                        }`}
+                        aria-hidden="true"
+                      />
+                      {apiStatus === "connected"
+                        ? "Inbox online"
+                        : apiStatus === "checking"
+                          ? "Checking API"
+                          : "API unreachable"}
+                    </span>
+                  </div>
+
+                  {fixtures.length > 0 ? (
+                    <div className="fixture-bar">
+                      <span className="fixture-bar-label">Replayable failure fixtures:</span>
+                      <div className="fixture-controls">
+                        <select
+                          aria-label="Select replayable failure fixture"
+                          className="fixture-select"
+                          value={selectedFixture}
+                          onChange={(e) => setSelectedFixture(e.target.value)}
+                        >
+                          {fixtures.map((f) => (
+                            <option key={f.name} value={f.name}>
+                              {f.name} — {f.workflow_name}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="action-btn"
+                          disabled={replaying || !selectedFixture}
+                          onClick={() => void handleReplayFixture()}
+                        >
+                          {replaying ? "Replaying..." : "Replay fixture"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="table-header-row" aria-hidden="true">
+                    <span>Workflow / Run</span>
+                    <span>Branch &amp; SHA</span>
+                    <span>Conclusion</span>
+                    <span>JEV Route &amp; Logs</span>
+                  </div>
+
+                  {feedState === "loading" ? (
+                    <div className="activity-empty">
+                      <strong>Loading pipeline runs...</strong>
+                      <p>Querying stored GitHub Actions deliveries from {apiBase}.</p>
+                    </div>
+                  ) : feedState === "error" ? (
+                    <div className="activity-empty">
+                      <strong>Unable to load pipeline runs</strong>
+                      <p>
+                        Check that the FastAPI backend and PostgreSQL database are reachable at{" "}
+                        <code>{apiBase}</code>.
+                      </p>
+                    </div>
+                  ) : runs.length === 0 ? (
+                    <div className="activity-empty">
+                      <div className="empty-icon-box" aria-hidden="true">
+                        <IconWorkflow />
+                      </div>
+                      <strong>No workflow deliveries received yet</strong>
+                      <p>
+                        Trigger a GitHub Actions workflow or replay a built-in fixture above to
+                        inspect JEV classification, routing decisions, and extracted error events.
+                      </p>
+                      <div className="empty-endpoint-hint">
+                        Health verified at {apiBase}/health
+                        {latencyMs !== null ? ` (${latencyMs} ms)` : ""}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="runs-list">
+                      {runs.slice(0, 10).map((run) => (
+                        <button
+                          key={run.id}
+                          type="button"
+                          className={`run-row ${selectedRunId === run.id ? "selected" : ""}`}
+                          onClick={() => handleSelectRun(run.id)}
+                        >
+                          <div className="run-primary">
+                            <strong>{run.workflow_name}</strong>
+                            <span>
+                              #{run.run_number ?? run.workflow_run_id} ·{" "}
+                              {formatRelativeTime(run.created_at)}
+                            </span>
+                          </div>
+
+                          <div className="run-branch">
+                            <code>{run.head_branch}</code>
+                            <span>{run.head_sha.slice(0, 7)}</span>
+                          </div>
+
+                          <div className="run-stage-meta">
+                            <span className={`status-badge ${conclusionTone(run.conclusion)}`}>
+                              {run.conclusion ?? run.status}
+                            </span>
+                            <span className="run-stage-sub">
+                              {run.jobs_count > 0
+                                ? `${run.failed_jobs_count}/${run.jobs_count} jobs failed`
+                                : "Jobs pending"}
+                            </span>
+                          </div>
+
+                          <div className="run-stage-meta">
+                            {run.route ? (
+                              <>
+                                <span className={`status-badge ${routeTone(run.route)}`}>
+                                  {run.route}
+                                </span>
+                                <span className="run-stage-sub">
+                                  {run.classified_category} (
+                                  {Math.round((run.classification_confidence ?? 0) * 100)}%)
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span className={`status-badge ${logStatusTone(run.log_status)}`}>
+                                  {run.log_status}
+                                </span>
+                                <span className="run-stage-sub">
+                                  {run.loki_pushed ? "Indexed in Loki" : "PostgreSQL metadata"}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <aside className="panel-card" aria-labelledby="guardrails-title">
+                  <div className="panel-header">
+                    <div className="panel-title-group">
+                      <h2 id="guardrails-title">Operational guardrails</h2>
+                      <p>Deterministic controls enforced outside the LLM</p>
+                    </div>
+                  </div>
+
+                  <ul className="guardrails-list">
+                    <li className="guardrail-item">
+                      <span className="guardrail-marker" aria-hidden="true">
+                        <IconCheck />
+                      </span>
+                      <div className="guardrail-copy">
+                        <strong>Deterministic policy router</strong>
+                        <span>
+                          Confidence thresholds (&ge;0.80 category, &ge;0.50 general, &lt;0.50 human
+                          triage) run independently of any LLM.
+                        </span>
+                      </div>
+                    </li>
+
+                    <li className="guardrail-item">
+                      <span className="guardrail-marker" aria-hidden="true">
+                        <IconCheck />
+                      </span>
+                      <div className="guardrail-copy">
+                        <strong>Security escalation gate</strong>
+                        <span>
+                          Credential leaks or prompt-injection markers inside logs always escalate
+                          to human_triage regardless of score.
+                        </span>
+                      </div>
+                    </li>
+
+                    <li className="guardrail-item">
+                      <span className="guardrail-marker" aria-hidden="true">
+                        <IconCheck />
+                      </span>
+                      <div className="guardrail-copy">
+                        <strong>Secret redaction &amp; retention</strong>
+                        <span>
+                          Tokens and passwords are scrubbed before Loki (14d retention) or
+                          PostgreSQL persistence.
+                        </span>
+                      </div>
+                    </li>
+
+                    <li className="guardrail-item">
+                      <span className="guardrail-marker pending" aria-hidden="true">
+                        <IconLock />
+                      </span>
+                      <div className="guardrail-copy">
+                        <strong>Human merge authority</strong>
+                        <span>
+                          No autonomous merges or deployments. Engineers review evidence and draft
+                          PRs.
+                        </span>
+                      </div>
+                    </li>
+                  </ul>
+                </aside>
+              </section>
+
+              {renderRunDetailPanel()}
+            </>
+          ) : activeTab === "runs" ? (
+            <>
+              <section className="page-header">
+                <div>
+                  <div className="eyebrow">
+                    <span className="eyebrow-pip" aria-hidden="true" />
+                    GitHub Actions inbox
+                  </div>
+                  <h1>Pipeline runs</h1>
+                  <p className="page-subtitle">
+                    Inspect completed workflow deliveries, job logs, Loki streams, and extracted
+                    error events.
+                  </p>
+                </div>
+
+                <div className="filter-tabs" role="group" aria-label="Filter runs by conclusion">
+                  {(["all", "failed", "success"] as const).map((filterKey) => (
+                    <button
+                      key={filterKey}
+                      type="button"
+                      className={`filter-tab ${runFilter === filterKey ? "active" : ""}`}
+                      onClick={() => setRunFilter(filterKey)}
+                    >
+                      {filterKey}
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <section className="panel-card">
+                {fixtures.length > 0 ? (
+                  <div className="fixture-bar">
+                    <span className="fixture-bar-label">Replayable failure fixtures:</span>
+                    <div className="fixture-controls">
+                      <select
+                        aria-label="Select replayable failure fixture"
+                        className="fixture-select"
+                        value={selectedFixture}
+                        onChange={(e) => setSelectedFixture(e.target.value)}
+                      >
+                        {fixtures.map((f) => (
+                          <option key={f.name} value={f.name}>
+                            {f.name} — {f.workflow_name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="action-btn"
+                        disabled={replaying || !selectedFixture}
+                        onClick={() => void handleReplayFixture()}
+                      >
+                        {replaying ? "Replaying..." : "Replay fixture"}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="table-header-row" aria-hidden="true">
+                  <span>Workflow / Run</span>
+                  <span>Branch &amp; SHA</span>
+                  <span>Conclusion</span>
+                  <span>JEV Route &amp; Logs</span>
+                </div>
+
+                {feedState === "loading" ? (
+                  <div className="activity-empty">
+                    <strong>Loading pipeline runs...</strong>
+                  </div>
+                ) : filteredRuns.length === 0 ? (
+                  <div className="activity-empty">
+                    <strong>No pipeline runs match filter &ldquo;{runFilter}&rdquo;</strong>
+                    <p>Switch filters or replay a fixture above to inspect run details.</p>
                   </div>
                 ) : (
-                  <>
-                    {selectedDetail.log_error ? (
-                      <div className="detail-alert">
-                        <strong>Log ingestion notice:</strong> {selectedDetail.log_error}
-                      </div>
-                    ) : null}
-
-                    {selectedDetail.error_events.length > 0 ? (
-                      <div className="events-section">
-                        <h4 className="events-section-title">
-                          Extracted error events ({selectedDetail.error_events.length})
-                        </h4>
-                        {selectedDetail.error_events.map((ev) => (
-                          <article key={ev.id} className="event-card">
-                            <div className="event-card-top">
-                              <div className="event-badges">
-                                <span className="event-category">{ev.category}</span>
-                                <span className="event-confidence">
-                                  confidence {Math.round(ev.confidence * 100)}%
-                                </span>
-                                {ev.failed_step ? (
-                                  <span className="event-confidence">step: {ev.failed_step}</span>
-                                ) : null}
-                              </div>
-                              <span className="event-fingerprint">
-                                fp:{ev.fingerprint.slice(0, 12)}
+                  <div className="runs-list">
+                    {filteredRuns.map((run) => (
+                      <button
+                        key={run.id}
+                        type="button"
+                        className={`run-row ${selectedRunId === run.id ? "selected" : ""}`}
+                        onClick={() => handleSelectRun(run.id)}
+                      >
+                        <div className="run-primary">
+                          <strong>{run.workflow_name}</strong>
+                          <span>
+                            #{run.run_number ?? run.workflow_run_id} ·{" "}
+                            {formatRelativeTime(run.created_at)}
+                          </span>
+                        </div>
+                        <div className="run-branch">
+                          <code>{run.head_branch}</code>
+                          <span>{run.head_sha.slice(0, 7)}</span>
+                        </div>
+                        <div className="run-stage-meta">
+                          <span className={`status-badge ${conclusionTone(run.conclusion)}`}>
+                            {run.conclusion ?? run.status}
+                          </span>
+                          <span className="run-stage-sub">
+                            {run.jobs_count > 0
+                              ? `${run.failed_jobs_count}/${run.jobs_count} jobs failed`
+                              : "Jobs pending"}
+                          </span>
+                        </div>
+                        <div className="run-stage-meta">
+                          {run.route ? (
+                            <>
+                              <span className={`status-badge ${routeTone(run.route)}`}>
+                                {run.route}
                               </span>
-                            </div>
-
-                            <div className="event-title">{ev.title}</div>
-
-                            <div className="event-tags">
-                              {Object.entries(ev.metadata_tags).map(([k, v]) => (
-                                <span key={k} className="event-tag">
-                                  {k}={String(v)}
-                                </span>
-                              ))}
-                              {ev.loki_reference ? (
-                                <span className="event-tag">loki={ev.loki_reference}</span>
-                              ) : null}
-                            </div>
-                          </article>
-                        ))}
-                      </div>
-                    ) : null}
-
-                    {selectedDetail.jobs.length === 0 ? (
-                      <p>
-                        No jobs recorded yet for this run (status:{" "}
-                        <code>{selectedDetail.log_status}</code>).
-                      </p>
-                    ) : (
-                      <div className="jobs-stack">
-                        {selectedDetail.jobs.map((job) => {
-                          const loadedStream = jobStreams[job.id];
-                          return (
-                            <article key={job.id} className="job-card">
-                              <div className="job-card-head">
-                                <div className="job-card-title">
-                                  <span
-                                    className={`status-badge ${conclusionTone(
-                                      job.conclusion ?? job.status
-                                    )}`}
-                                  >
-                                    {job.conclusion ?? job.status}
-                                  </span>
-                                  <strong>{job.name}</strong>
-                                </div>
-
-                                <div className="job-meta-tags">
-                                  <span>logs: {job.log_status}</span>
-                                  {job.loki_stream_label ? (
-                                    <button
-                                      type="button"
-                                      className="action-btn"
-                                      disabled={loadingJobStreamId === job.id}
-                                      onClick={() =>
-                                        void handleLoadLokiStream(selectedDetail.id, job.id)
-                                      }
-                                    >
-                                      {loadingJobStreamId === job.id
-                                        ? "Querying Loki..."
-                                        : loadedStream
-                                          ? `Stream (${loadedStream.source})`
-                                          : "Query Loki stream"}
-                                    </button>
-                                  ) : null}
-                                  {job.html_url ? (
-                                    <a
-                                      href={job.html_url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                    >
-                                      GitHub job ↗
-                                    </a>
-                                  ) : null}
-                                </div>
-                              </div>
-
-                              {job.steps_summary.length > 0 ? (
-                                <div className="steps-strip">
-                                  {job.steps_summary.map((step, idx) => (
-                                    <span
-                                      key={`${job.id}-step-${step.number ?? idx}`}
-                                      className={`step-chip ${
-                                        step.conclusion === "failure" ? "step-failed" : ""
-                                      }`}
-                                    >
-                                      {step.number ? `${step.number}. ` : ""}
-                                      {step.name} ({step.conclusion ?? step.status})
-                                    </span>
-                                  ))}
-                                </div>
-                              ) : null}
-
-                              {loadedStream ? (
-                                <div className="log-viewer-wrap">
-                                  <div className="log-viewer-label">
-                                    <span>
-                                      Normalized log stream ({loadedStream.source}) — untrusted
-                                      input
-                                    </span>
-                                    <span>{loadedStream.lines.length} lines</span>
-                                  </div>
-                                  <pre className="log-pre">{loadedStream.lines.join("\n")}</pre>
-                                </div>
-                              ) : job.log_excerpt ? (
-                                <div className="log-viewer-wrap">
-                                  <div className="log-viewer-label">
-                                    <span>Untrusted workflow log excerpt (redacted, bounded)</span>
-                                    <span>{job.loki_stream_label ?? "PostgreSQL excerpt"}</span>
-                                  </div>
-                                  <pre className="log-pre">{job.log_excerpt}</pre>
-                                </div>
-                              ) : null}
-                            </article>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </>
+                              <span className="run-stage-sub">
+                                {run.classified_category} (
+                                {Math.round((run.classification_confidence ?? 0) * 100)}%)
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className={`status-badge ${logStatusTone(run.log_status)}`}>
+                                {run.log_status}
+                              </span>
+                              <span className="run-stage-sub">
+                                {run.loki_pushed ? "Indexed in Loki" : "PostgreSQL metadata"}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 )}
-              </div>
-            </section>
-          ) : null}
+              </section>
+
+              {renderRunDetailPanel()}
+            </>
+          ) : (
+            <>
+              <section className="page-header">
+                <div>
+                  <div className="eyebrow">
+                    <span className="eyebrow-pip" aria-hidden="true" />
+                    JEV classification &amp; policy routing
+                  </div>
+                  <h1>Investigations queue</h1>
+                  <p className="page-subtitle">
+                    Failures classified by JEV and routed deterministically across category,
+                    general, and human triage paths.
+                  </p>
+                </div>
+
+                <div className="header-actions">
+                  <button
+                    type="button"
+                    className="action-btn"
+                    disabled={apiStatus !== "connected" || benchmarkLoading}
+                    onClick={() => void handleRunBenchmark()}
+                  >
+                    {benchmarkLoading
+                      ? "Running benchmark..."
+                      : benchmark
+                        ? "Hide JEV benchmark"
+                        : "Run JEV benchmark"}
+                  </button>
+                </div>
+              </section>
+
+              {benchmark ? (
+                <section className="benchmark-panel" aria-label="JEV labeled fixture benchmark">
+                  <div className="panel-header">
+                    <div className="panel-title-group">
+                      <h2>JEV Labeled Fixture Benchmark ({benchmark.provider})</h2>
+                      <p>
+                        Thresholds: high &ge; {benchmark.high_threshold.toFixed(2)}, medium &ge;{" "}
+                        {benchmark.medium_threshold.toFixed(2)}
+                      </p>
+                    </div>
+                    <div className="benchmark-summary">
+                      <span className="status-badge tone-success">
+                        {benchmark.passed_cases}/{benchmark.total_cases} passed
+                      </span>
+                      <span>Cat acc: {Math.round(benchmark.category_accuracy * 100)}%</span>
+                      <span>Route acc: {Math.round(benchmark.route_accuracy * 100)}%</span>
+                    </div>
+                  </div>
+                  <table className="benchmark-table">
+                    <thead>
+                      <tr>
+                        <th>Case</th>
+                        <th>Expected Category</th>
+                        <th>Actual Category</th>
+                        <th>Expected Route</th>
+                        <th>Actual Route</th>
+                        <th>Confidence</th>
+                        <th>Result</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {benchmark.results.map((r) => (
+                        <tr key={r.case_id}>
+                          <td>{r.case_id}</td>
+                          <td>{r.expected_category}</td>
+                          <td>{r.actual_category}</td>
+                          <td>{r.expected_route}</td>
+                          <td>{r.actual_route}</td>
+                          <td>{Math.round(r.confidence * 100)}%</td>
+                          <td>
+                            <span
+                              className={`status-badge ${r.passed ? "tone-success" : "tone-failure"}`}
+                            >
+                              {r.passed ? "pass" : "fail"}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              ) : null}
+
+              <section className="panel-card">
+                <div className="panel-header">
+                  <div className="panel-title-group">
+                    <h2>Routed failures ({filteredInvestigations.length})</h2>
+                    <p>Click any investigation row to inspect the classification &amp; logs</p>
+                  </div>
+
+                  <div className="filter-tabs" role="group" aria-label="Filter by deterministic route">
+                    {(
+                      [
+                        "all",
+                        "category_investigation",
+                        "general_investigation",
+                        "human_triage",
+                      ] as const
+                    ).map((rk) => (
+                      <button
+                        key={rk}
+                        type="button"
+                        className={`filter-tab ${routeFilter === rk ? "active" : ""}`}
+                        onClick={() => setRouteFilter(rk)}
+                      >
+                        {rk}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="table-header-row" aria-hidden="true">
+                  <span>Category &amp; ID</span>
+                  <span>Deterministic route</span>
+                  <span>Confidence</span>
+                  <span>State &amp; Updated</span>
+                </div>
+
+                {filteredInvestigations.length === 0 ? (
+                  <div className="activity-empty">
+                    <strong>No routed investigations yet</strong>
+                    <p>
+                      Failed GitHub runs or replayed failure fixtures automatically create a
+                      classified investigation record here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="runs-list">
+                    {filteredInvestigations.map((inv) => (
+                      <button
+                        key={inv.id}
+                        type="button"
+                        className={`run-row ${selectedRunId === inv.pipeline_run_id ? "selected" : ""}`}
+                        onClick={() => handleOpenInvestigationRun(inv.pipeline_run_id)}
+                      >
+                        <div className="run-primary">
+                          <strong>{inv.category}</strong>
+                          <span>inv:{inv.id.slice(0, 8)}</span>
+                        </div>
+                        <div>
+                          <span className={`status-badge ${routeTone(inv.route)}`}>{inv.route}</span>
+                        </div>
+                        <div className="run-stage-meta">
+                          <strong>{Math.round(inv.confidence * 100)}%</strong>
+                        </div>
+                        <div className="run-stage-meta">
+                          <span className="status-badge tone-info">{inv.state}</span>
+                          <span className="run-stage-sub">
+                            {formatRelativeTime(inv.updated_at)}
+                          </span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {renderRunDetailPanel()}
+            </>
+          )}
 
           <footer className="page-footer">
             <span>

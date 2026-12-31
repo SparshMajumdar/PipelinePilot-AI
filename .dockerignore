@@ -1,0 +1,34 @@
+# Version control & docs
+.git/
+.gitignore
+.github/
+*.md
+
+# Python virtualenvs & caches
+.venv/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.ruff_cache/
+**/.mypy_cache/
+
+# Node dependencies & build artifacts
+**/node_modules/
+**/.next/
+**/*.tsbuildinfo
+**/dist/
+**/coverage/
+
+# Secrets & local environment files
+.env
+.env.*
+*.pem
+apps/backend/secrets/
+backend/secrets/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db

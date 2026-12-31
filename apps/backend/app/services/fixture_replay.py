@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models import PipelineRun, WebhookDelivery
+from app.services.classification_orchestrator import classify_and_route_run
 from app.services.github_app import GitHubJobRecord
 from app.services.pipeline_ingestion import persist_job_and_events
 
@@ -152,6 +153,8 @@ async def replay_fixture(db: AsyncSession, fixture_name: str) -> PipelineRun:
     )
     run.loki_pushed = loki_pushed
     run.log_status = "fetched"
+    await db.flush()
+    await classify_and_route_run(db, run)
     await db.commit()
     await db.refresh(run)
     return run

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.database.connection import SessionLocal
 from app.models import ErrorEvent, PipelineJob, PipelineRun
+from app.services.classification_orchestrator import classify_and_route_run
 from app.services.error_extractor import extract_error_events
 from app.services.github_app import (
     GitHubAppClient,
@@ -211,6 +212,8 @@ async def ingest_pipeline_run(pipeline_run_id: uuid.UUID) -> None:
         else:
             run.log_status = "fetched"
             run.log_error = None
+        await db.flush()
+        await classify_and_route_run(db, run)
         await db.commit()
 
 

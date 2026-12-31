@@ -14,8 +14,10 @@ Prefix: `/api`. IDs are opaque UUIDs. List endpoints should add cursor paginatio
 | GET | `/fixtures` | List built-in replayable workflow failure fixtures | Implemented |
 | POST | `/fixtures/{fixture_name}/replay` | Replay a failure fixture through normalization, Loki push, and extraction | Implemented |
 | POST | `/retention/purge` | Preview (`dry_run=true`) or execute PostgreSQL log/event retention purge | Implemented |
-| GET | `/investigations` | List investigations | Planned |
-| GET | `/investigations/{id}` | Investigation, evidence and steps | Planned |
+| GET | `/investigations` | List routed investigations with optional route/state filters | Implemented |
+| GET | `/investigations/{id}` | Investigation detail and linked classification decision | Implemented |
+| POST | `/pipelines/{id}/classify` | Re-run JEV classification and deterministic routing for a failed run | Implemented |
+| GET | `/classification/benchmark` | Evaluate JEV classifier + router against labeled benchmark cases | Implemented |
 | POST | `/investigations/{id}/run` | Request investigation | Planned |
 | GET | `/remediations` | List proposals | Planned |
 | POST | `/remediations/{id}/validate` | Request sandbox validation | Planned |

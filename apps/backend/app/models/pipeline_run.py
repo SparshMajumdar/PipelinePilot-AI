@@ -21,6 +21,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database.base import Base
 
 if TYPE_CHECKING:
+    from app.models.classification import ClassificationDecision, Investigation
     from app.models.error_event import ErrorEvent
     from app.models.pipeline_job import PipelineJob
 
@@ -71,4 +72,16 @@ class PipelineRun(Base):
         back_populates="pipeline_run",
         cascade="all, delete-orphan",
         order_by="ErrorEvent.created_at",
+    )
+    classification: Mapped[ClassificationDecision | None] = relationship(
+        "ClassificationDecision",
+        back_populates="pipeline_run",
+        uselist=False,
+        cascade="all, delete-orphan",
+    )
+    investigation: Mapped[Investigation | None] = relationship(
+        "Investigation",
+        back_populates="pipeline_run",
+        uselist=False,
+        cascade="all, delete-orphan",
     )

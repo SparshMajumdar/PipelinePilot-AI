@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from app.api.routes.classifications import router as classifications_router
 from app.api.routes.pipelines import router as pipelines_router
 from app.api.routes.webhooks import router as webhooks_router
 
@@ -16,6 +17,7 @@ app.add_middleware(
 )
 app.include_router(webhooks_router, prefix="/api")
 app.include_router(pipelines_router, prefix="/api")
+app.include_router(classifications_router, prefix="/api")
 Instrumentator(excluded_handlers=["/metrics", "/health"]).instrument(app).expose(
     app, include_in_schema=False
 )

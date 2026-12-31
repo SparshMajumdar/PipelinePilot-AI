@@ -10,9 +10,16 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.routes.classifications import ClassificationOut, InvestigationOut
 from app.config import get_settings
 from app.database.connection import get_db
-from app.models import ErrorEvent, PipelineJob, PipelineRun
+from app.models import (
+    ClassificationDecision,
+    ErrorEvent,
+    Investigation,
+    PipelineJob,
+    PipelineRun,
+)
 from app.services.fixture_replay import (
     FixtureNotFoundError,
     list_fixtures,
@@ -82,6 +89,9 @@ class PipelineRunSummaryOut(BaseModel):
     jobs_count: int
     failed_jobs_count: int
     error_events_count: int = 0
+    route: str | None = None
+    classified_category: str | None = None
+    classification_confidence: float | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -94,6 +104,8 @@ class PipelineListResponse(BaseModel):
 class PipelineDetailResponse(PipelineRunSummaryOut):
     jobs: list[PipelineJobOut]
     error_events: list[ErrorEventOut]
+    classification: ClassificationOut | None = None
+    investigation: InvestigationOut | None = None
 
 
 class ErrorEventListResponse(BaseModel):
@@ -137,6 +149,7 @@ class DashboardMetricsResponse(BaseModel):
     error_events_count: int
     investigations: int | None = None
     awaiting_review: int | None = None
+    routing_breakdown: dict[str, int]
     github_app_configured: bool
     allowed_repository: str | None
 
@@ -163,13 +176,31 @@ async def get_dashboard_metrics(
     )
     row = (await db.execute(stmt)).one()
     events_count = int((await db.execute(select(func.count(ErrorEvent.id)))).scalar_one() or 0)
+    inv_rows = (
+        await db.execute(
+            select(Investigation.route, func.count(Investigation.id)).group_by(Investigation.route)
+        )
+    ).all()
+    breakdown = {
+        "category_investigation": 0,
+        "general_investigation": 0,
+        "human_triage": 0,
+    }
+    total_inv = 0
+    for route_name, count in inv_rows:
+        cnt = int(count or 0)
+        total_inv += cnt
+        if route_name in breakdown:
+            breakdown[route_name] = cnt
+
     return DashboardMetricsResponse(
         total_runs=int(row[0] or 0),
         failed_runs=int(row[1] or 0),
         pending_log_fetches=int(row[2] or 0),
         error_events_count=events_count,
-        investigations=None,
+        investigations=total_inv if total_inv > 0 else None,
         awaiting_review=None,
+        routing_breakdown=breakdown,
         github_app_configured=settings.github_app_configured,
         allowed_repository=settings.github_allowed_repository,
     )
@@ -194,17 +225,24 @@ async def list_pipelines(
         select(
             PipelineRun,
             func.coalesce(event_counts_subq.c.events_count, 0),
+            ClassificationDecision.route,
+            ClassificationDecision.category,
+            ClassificationDecision.confidence,
         )
         .outerjoin(event_counts_subq, PipelineRun.id == event_counts_subq.c.pipeline_run_id)
+        .outerjoin(ClassificationDecision, PipelineRun.id == ClassificationDecision.pipeline_run_id)
         .order_by(PipelineRun.created_at.desc())
         .offset(offset)
         .limit(limit)
     )
     rows = (await db.execute(stmt)).all()
     items: list[PipelineRunSummaryOut] = []
-    for run, ev_count in rows:
+    for run, ev_count, cls_route, cls_cat, cls_conf in rows:
         summary = PipelineRunSummaryOut.model_validate(run)
         summary.error_events_count = int(ev_count or 0)
+        summary.route = cls_route
+        summary.classified_category = cls_cat
+        summary.classification_confidence = cls_conf
         items.append(summary)
     return PipelineListResponse(items=items, total=total)
 
@@ -216,7 +254,12 @@ async def get_pipeline_detail(
 ) -> PipelineDetailResponse:
     stmt = (
         select(PipelineRun)
-        .options(selectinload(PipelineRun.jobs), selectinload(PipelineRun.error_events))
+        .options(
+            selectinload(PipelineRun.jobs),
+            selectinload(PipelineRun.error_events),
+            selectinload(PipelineRun.classification),
+            selectinload(PipelineRun.investigation),
+        )
         .where(PipelineRun.id == pipeline_id)
     )
     run = (await db.execute(stmt)).scalar_one_or_none()
@@ -224,6 +267,10 @@ async def get_pipeline_detail(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pipeline run not found")
     detail = PipelineDetailResponse.model_validate(run)
     detail.error_events_count = len(run.error_events)
+    if run.classification:
+        detail.route = run.classification.route
+        detail.classified_category = run.classification.category
+        detail.classification_confidence = run.classification.confidence
     return detail
 
 
