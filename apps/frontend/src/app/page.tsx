@@ -15,6 +15,7 @@ interface DashboardMetrics {
   total_runs: number;
   failed_runs: number;
   pending_log_fetches: number;
+  error_events_count: number;
   investigations: number | null;
   awaiting_review: number | null;
   github_app_configured: boolean;
@@ -38,8 +39,26 @@ interface PipelineRunSummary {
   loki_pushed: boolean;
   jobs_count: number;
   failed_jobs_count: number;
+  error_events_count: number;
   created_at: string;
   updated_at: string;
+}
+
+interface ErrorEventRecord {
+  id: string;
+  pipeline_run_id: string;
+  pipeline_job_id: string;
+  category: string;
+  confidence: number;
+  severity: string;
+  fingerprint: string;
+  failed_step: string | null;
+  title: string;
+  summary: string;
+  evidence_lines: Array<{ line_number: number; text: string }>;
+  metadata_tags: Record<string, string | number>;
+  loki_reference: string | null;
+  created_at: string;
 }
 
 interface PipelineStepSummary {
@@ -66,6 +85,21 @@ interface PipelineJob {
 
 interface PipelineDetail extends PipelineRunSummary {
   jobs: PipelineJob[];
+  error_events: ErrorEventRecord[];
+}
+
+interface FixtureInfo {
+  name: string;
+  description: string;
+  repository: string;
+  workflow_name: string;
+  conclusion: string;
+}
+
+interface JobLogStream {
+  source: string;
+  lines: string[];
+  notice: string | null;
 }
 
 const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -271,12 +305,17 @@ export default function Home() {
 
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [runs, setRuns] = useState<PipelineRunSummary[]>([]);
+  const [fixtures, setFixtures] = useState<FixtureInfo[]>([]);
+  const [selectedFixture, setSelectedFixture] = useState<string>("");
+  const [replaying, setReplaying] = useState(false);
   const [feedState, setFeedState] = useState<FeedState>("loading");
 
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<PipelineDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [syncingRunId, setSyncingRunId] = useState<string | null>(null);
+  const [jobStreams, setJobStreams] = useState<Record<string, JobLogStream>>({});
+  const [loadingJobStreamId, setLoadingJobStreamId] = useState<string | null>(null);
 
   const controllerRef = useRef<AbortController | null>(null);
 
@@ -341,12 +380,16 @@ export default function Home() {
         });
 
         try {
-          const [metricsResp, runsResp] = await Promise.all([
+          const [metricsResp, runsResp, fixturesResp] = await Promise.all([
             fetch(`${apiBase}/api/dashboard/metrics`, {
               signal: controller.signal,
               headers: { Accept: "application/json" },
             }),
             fetch(`${apiBase}/api/pipelines?limit=20`, {
+              signal: controller.signal,
+              headers: { Accept: "application/json" },
+            }),
+            fetch(`${apiBase}/api/fixtures`, {
               signal: controller.signal,
               headers: { Accept: "application/json" },
             }),
@@ -360,6 +403,13 @@ export default function Home() {
           const runsData = (await runsResp.json()) as { items: PipelineRunSummary[]; total: number };
           setMetrics(metricsData);
           setRuns(runsData.items);
+          if (fixturesResp.ok) {
+            const fixturesData = (await fixturesResp.json()) as { items: FixtureInfo[] };
+            setFixtures(fixturesData.items);
+            if (!selectedFixture && fixturesData.items.length > 0) {
+              setSelectedFixture(fixturesData.items[0].name);
+            }
+          }
           setFeedState("ready");
 
           if (selectedRunId) {
@@ -381,7 +431,7 @@ export default function Home() {
       .finally(() => {
         window.clearTimeout(timeout);
       });
-  }, [loadRunDetail, selectedRunId]);
+  }, [loadRunDetail, selectedFixture, selectedRunId]);
 
   useEffect(() => {
     refreshConsole();
@@ -397,6 +447,7 @@ export default function Home() {
       return;
     }
     setSelectedRunId(runId);
+    setJobStreams({});
     void loadRunDetail(runId);
   };
 
@@ -414,6 +465,41 @@ export default function Home() {
       }
     } finally {
       setSyncingRunId(null);
+    }
+  };
+
+  const handleReplayFixture = async () => {
+    if (!selectedFixture || replaying) return;
+    setReplaying(true);
+    try {
+      const resp = await fetch(`${apiBase}/api/fixtures/${selectedFixture}/replay`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok) {
+        const created = (await resp.json()) as PipelineRunSummary;
+        setSelectedRunId(created.id);
+        setJobStreams({});
+        refreshConsole();
+        void loadRunDetail(created.id);
+      }
+    } finally {
+      setReplaying(false);
+    }
+  };
+
+  const handleLoadLokiStream = async (pipelineId: string, jobId: string) => {
+    setLoadingJobStreamId(jobId);
+    try {
+      const resp = await fetch(`${apiBase}/api/pipelines/${pipelineId}/logs/${jobId}`, {
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as JobLogStream;
+        setJobStreams((prev) => ({ ...prev, [jobId]: data }));
+      }
+    } finally {
+      setLoadingJobStreamId(null);
     }
   };
 
@@ -444,15 +530,15 @@ export default function Home() {
     },
     {
       num: "03",
-      title: "Triage & graph",
-      detail: "Deterministic classification and bounded LangGraph diagnosis.",
-      badge: "Soon",
-      state: "planned",
+      title: "Error extraction",
+      detail: "Secret redaction, structured error events, 14d Loki retention.",
+      badge: "Ready",
+      state: "ready",
     },
     {
       num: "04",
-      title: "Isolated check",
-      detail: "Minimal patch validation inside an allowlisted sandbox.",
+      title: "Triage & sandbox",
+      detail: "JEV classification, LangGraph diagnosis, and isolated checks.",
       badge: "Soon",
       state: "planned",
     },
@@ -596,8 +682,8 @@ export default function Home() {
               </div>
               <h1>CI failure triage console</h1>
               <p className="page-subtitle">
-                Deterministic webhook ingestion, GitHub Actions job logs, and human-reviewed
-                remediations for Escalation Desk.
+                Deterministic webhook ingestion, normalized error event extraction, and
+                human-reviewed remediations for Escalation Desk.
               </p>
             </div>
 
@@ -622,13 +708,14 @@ export default function Home() {
                   <OrbitTraceEmblem />
                 </div>
                 <div>
-                  <div className="kicker-row">Control plane · Phase 2 GitHub integration</div>
+                  <div className="kicker-row">Control plane · Phase 3 logs &amp; events</div>
                   <h2 id="architecture-title">
                     Evidence first, isolated validation, human merge authority
                   </h2>
                   <p id="repo-connect-note">
-                    Signed <code>workflow_run</code> webhooks are verified, deduplicated in
-                    PostgreSQL, and queued for GitHub App job metadata and failed-log ingestion.
+                    Completed <code>workflow_run</code> events are ingested via GitHub App,
+                    redacted and indexed in Loki (14-day retention), and normalized into
+                    structured <code>error_events</code>.
                   </p>
                 </div>
               </div>
@@ -639,8 +726,10 @@ export default function Home() {
                   <span className="endpoint-value">{apiBase}</span>
                 </div>
                 <div className="endpoint-row">
-                  <span className="endpoint-label">Webhook route</span>
-                  <span className="endpoint-value">POST /api/webhooks/github</span>
+                  <span className="endpoint-label">Extracted events</span>
+                  <span className="endpoint-value">
+                    {hasRuns ? `${metrics?.error_events_count ?? 0} stored` : "—"}
+                  </span>
                 </div>
                 <div className="endpoint-row">
                   <span className="endpoint-label">GitHub App auth</span>
@@ -684,7 +773,7 @@ export default function Home() {
               <h2>Run health</h2>
               <span className="section-meta">
                 {hasRuns
-                  ? `${metrics?.total_runs} deliveries recorded`
+                  ? `${metrics?.total_runs} deliveries · ${metrics?.error_events_count ?? 0} error events`
                   : "Awaiting first connected delivery"}
               </span>
             </div>
@@ -697,9 +786,7 @@ export default function Home() {
                     <IconWorkflow />
                   </span>
                 </div>
-                <div className="metric-value">
-                  {hasRuns ? metrics?.total_runs : "—"}
-                </div>
+                <div className="metric-value">{hasRuns ? metrics?.total_runs : "—"}</div>
                 <div className="metric-caption">
                   Completed GitHub Actions runs recorded in the inbox
                 </div>
@@ -712,11 +799,9 @@ export default function Home() {
                     <IconAlert />
                   </span>
                 </div>
-                <div className="metric-value">
-                  {hasRuns ? metrics?.failed_runs : "—"}
-                </div>
+                <div className="metric-value">{hasRuns ? metrics?.failed_runs : "—"}</div>
                 <div className="metric-caption">
-                  Failures queued for job log retrieval and triage
+                  Failures with normalized error event extraction
                 </div>
               </article>
 
@@ -727,9 +812,7 @@ export default function Home() {
                     <IconSearch />
                   </span>
                 </div>
-                <div className="metric-value">
-                  {metrics?.investigations ?? "—"}
-                </div>
+                <div className="metric-value">{metrics?.investigations ?? "—"}</div>
                 <div className="metric-caption">
                   Diagnoses grounded in workflow logs and code evidence
                 </div>
@@ -742,9 +825,7 @@ export default function Home() {
                     <IconShieldCheck />
                   </span>
                 </div>
-                <div className="metric-value">
-                  {metrics?.awaiting_review ?? "—"}
-                </div>
+                <div className="metric-value">{metrics?.awaiting_review ?? "—"}</div>
                 <div className="metric-caption">
                   Validated patch proposals requiring engineer sign-off
                 </div>
@@ -778,11 +859,39 @@ export default function Home() {
                 </span>
               </div>
 
+              {fixtures.length > 0 ? (
+                <div className="fixture-bar">
+                  <span className="fixture-bar-label">Replayable failure fixtures:</span>
+                  <div className="fixture-controls">
+                    <select
+                      aria-label="Select replayable failure fixture"
+                      className="fixture-select"
+                      value={selectedFixture}
+                      onChange={(e) => setSelectedFixture(e.target.value)}
+                    >
+                      {fixtures.map((f) => (
+                        <option key={f.name} value={f.name}>
+                          {f.name} — {f.workflow_name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="action-btn"
+                      disabled={replaying || !selectedFixture}
+                      onClick={() => void handleReplayFixture()}
+                    >
+                      {replaying ? "Replaying..." : "Replay fixture"}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
               <div className="table-header-row" aria-hidden="true">
                 <span>Workflow / Run</span>
                 <span>Branch &amp; SHA</span>
                 <span>Conclusion</span>
-                <span>Log ingestion</span>
+                <span>Logs &amp; Events</span>
               </div>
 
               {feedState === "loading" ? (
@@ -805,8 +914,8 @@ export default function Home() {
                   </div>
                   <strong>No workflow deliveries received yet</strong>
                   <p>
-                    Once GitHub delivers a signed <code>workflow_run</code> completion event over
-                    HTTPS, run metadata and job logs will appear here.
+                    Trigger a GitHub Actions workflow or replay a built-in fixture above to inspect
+                    normalized logs and extracted error events.
                   </p>
                   <div className="empty-endpoint-hint">
                     Health verified at {apiBase}/health
@@ -825,7 +934,8 @@ export default function Home() {
                       <div className="run-primary">
                         <strong>{run.workflow_name}</strong>
                         <span>
-                          #{run.run_number ?? run.workflow_run_id} · {formatRelativeTime(run.created_at)}
+                          #{run.run_number ?? run.workflow_run_id} ·{" "}
+                          {formatRelativeTime(run.created_at)}
                         </span>
                       </div>
 
@@ -848,6 +958,9 @@ export default function Home() {
                       <div className="run-stage-meta">
                         <span className={`status-badge ${logStatusTone(run.log_status)}`}>
                           {run.log_status}
+                          {run.error_events_count > 0
+                            ? ` · ${run.error_events_count} evt`
+                            : ""}
                         </span>
                         <span className="run-stage-sub">
                           {run.loki_pushed ? "Indexed in Loki" : "PostgreSQL metadata"}
@@ -873,10 +986,10 @@ export default function Home() {
                     <IconCheck />
                   </span>
                   <div className="guardrail-copy">
-                    <strong>HMAC-SHA256 &amp; allowlist</strong>
+                    <strong>Secret redaction &amp; normalization</strong>
                     <span>
-                      Webhooks require a valid signature, 1 MiB size cap, and configured repository
-                      match.
+                      GitHub tokens, Bearer headers, and DB passwords are scrubbed before Loki or
+                      PostgreSQL persistence.
                     </span>
                   </div>
                 </li>
@@ -886,22 +999,23 @@ export default function Home() {
                     <IconCheck />
                   </span>
                   <div className="guardrail-copy">
-                    <strong>Idempotent PostgreSQL inbox</strong>
+                    <strong>Deterministic error extraction</strong>
                     <span>
-                      GitHub delivery IDs are deduplicated atomically on conflict before queuing.
+                      CI logs are parsed into typed, fingerprinted error events without model
+                      execution.
                     </span>
                   </div>
                 </li>
 
                 <li className="guardrail-item">
-                  <span className="guardrail-marker pending" aria-hidden="true">
-                    <IconLock />
+                  <span className="guardrail-marker" aria-hidden="true">
+                    <IconCheck />
                   </span>
                   <div className="guardrail-copy">
-                    <strong>Bounded log ingestion</strong>
+                    <strong>Bounded retention rules</strong>
                     <span>
-                      Job logs are capped at 2 MiB per job, stripped of ANSI escapes, and treated
-                      as untrusted input.
+                      Loki enforces 14-day retention via compactor; PostgreSQL excerpts and events
+                      support deterministic purge policies.
                     </span>
                   </div>
                 </li>
@@ -934,7 +1048,9 @@ export default function Home() {
                   </h3>
                   <span>
                     {selectedDetail
-                      ? `Delivery ${selectedDetail.delivery_id} · ${selectedDetail.head_branch}@${selectedDetail.head_sha.slice(0, 7)}`
+                      ? `Delivery ${selectedDetail.delivery_id} · ${
+                          selectedDetail.head_branch
+                        }@${selectedDetail.head_sha.slice(0, 7)}`
                       : `Run ${selectedRunId}`}
                   </span>
                 </div>
@@ -950,15 +1066,17 @@ export default function Home() {
                       Open on GitHub
                     </a>
                   ) : null}
-                  <button
-                    type="button"
-                    className="action-btn"
-                    disabled={!githubAppReady || syncingRunId === selectedRunId}
-                    onClick={() => void handleSyncRun(selectedRunId)}
-                  >
-                    <IconRefresh />
-                    {syncingRunId === selectedRunId ? "Syncing..." : "Re-sync jobs"}
-                  </button>
+                  {selectedDetail && !selectedDetail.delivery_id.startsWith("fixture-") ? (
+                    <button
+                      type="button"
+                      className="action-btn"
+                      disabled={!githubAppReady || syncingRunId === selectedRunId}
+                      onClick={() => void handleSyncRun(selectedRunId)}
+                    >
+                      <IconRefresh />
+                      {syncingRunId === selectedRunId ? "Syncing..." : "Re-sync jobs"}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="action-btn"
@@ -974,7 +1092,7 @@ export default function Home() {
 
               <div className="detail-body">
                 {detailLoading && !selectedDetail ? (
-                  <p>Loading workflow jobs and log excerpts...</p>
+                  <p>Loading workflow jobs, extracted events, and log excerpts...</p>
                 ) : !selectedDetail ? (
                   <div className="detail-alert">
                     Unable to load job details for this pipeline run.
@@ -987,6 +1105,45 @@ export default function Home() {
                       </div>
                     ) : null}
 
+                    {selectedDetail.error_events.length > 0 ? (
+                      <div className="events-section">
+                        <h4 className="events-section-title">
+                          Extracted error events ({selectedDetail.error_events.length})
+                        </h4>
+                        {selectedDetail.error_events.map((ev) => (
+                          <article key={ev.id} className="event-card">
+                            <div className="event-card-top">
+                              <div className="event-badges">
+                                <span className="event-category">{ev.category}</span>
+                                <span className="event-confidence">
+                                  confidence {Math.round(ev.confidence * 100)}%
+                                </span>
+                                {ev.failed_step ? (
+                                  <span className="event-confidence">step: {ev.failed_step}</span>
+                                ) : null}
+                              </div>
+                              <span className="event-fingerprint">
+                                fp:{ev.fingerprint.slice(0, 12)}
+                              </span>
+                            </div>
+
+                            <div className="event-title">{ev.title}</div>
+
+                            <div className="event-tags">
+                              {Object.entries(ev.metadata_tags).map(([k, v]) => (
+                                <span key={k} className="event-tag">
+                                  {k}={String(v)}
+                                </span>
+                              ))}
+                              {ev.loki_reference ? (
+                                <span className="event-tag">loki={ev.loki_reference}</span>
+                              ) : null}
+                            </div>
+                          </article>
+                        ))}
+                      </div>
+                    ) : null}
+
                     {selectedDetail.jobs.length === 0 ? (
                       <p>
                         No jobs recorded yet for this run (status:{" "}
@@ -994,62 +1151,91 @@ export default function Home() {
                       </p>
                     ) : (
                       <div className="jobs-stack">
-                        {selectedDetail.jobs.map((job) => (
-                          <article key={job.id} className="job-card">
-                            <div className="job-card-head">
-                              <div className="job-card-title">
-                                <span
-                                  className={`status-badge ${conclusionTone(
-                                    job.conclusion ?? job.status
-                                  )}`}
-                                >
-                                  {job.conclusion ?? job.status}
-                                </span>
-                                <strong>{job.name}</strong>
-                              </div>
-
-                              <div className="job-meta-tags">
-                                <span>logs: {job.log_status}</span>
-                                {job.loki_stream_label ? <span>· Loki</span> : null}
-                                {job.html_url ? (
-                                  <a
-                                    href={job.html_url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                  >
-                                    GitHub job ↗
-                                  </a>
-                                ) : null}
-                              </div>
-                            </div>
-
-                            {job.steps_summary.length > 0 ? (
-                              <div className="steps-strip">
-                                {job.steps_summary.map((step, idx) => (
+                        {selectedDetail.jobs.map((job) => {
+                          const loadedStream = jobStreams[job.id];
+                          return (
+                            <article key={job.id} className="job-card">
+                              <div className="job-card-head">
+                                <div className="job-card-title">
                                   <span
-                                    key={`${job.id}-step-${step.number ?? idx}`}
-                                    className={`step-chip ${
-                                      step.conclusion === "failure" ? "step-failed" : ""
-                                    }`}
+                                    className={`status-badge ${conclusionTone(
+                                      job.conclusion ?? job.status
+                                    )}`}
                                   >
-                                    {step.number ? `${step.number}. ` : ""}
-                                    {step.name} ({step.conclusion ?? step.status})
+                                    {job.conclusion ?? job.status}
                                   </span>
-                                ))}
-                              </div>
-                            ) : null}
-
-                            {job.log_excerpt ? (
-                              <div className="log-viewer-wrap">
-                                <div className="log-viewer-label">
-                                  <span>Untrusted workflow log excerpt (bounded)</span>
-                                  <span>{job.loki_stream_label ?? "PostgreSQL excerpt"}</span>
+                                  <strong>{job.name}</strong>
                                 </div>
-                                <pre className="log-pre">{job.log_excerpt}</pre>
+
+                                <div className="job-meta-tags">
+                                  <span>logs: {job.log_status}</span>
+                                  {job.loki_stream_label ? (
+                                    <button
+                                      type="button"
+                                      className="action-btn"
+                                      disabled={loadingJobStreamId === job.id}
+                                      onClick={() =>
+                                        void handleLoadLokiStream(selectedDetail.id, job.id)
+                                      }
+                                    >
+                                      {loadingJobStreamId === job.id
+                                        ? "Querying Loki..."
+                                        : loadedStream
+                                          ? `Stream (${loadedStream.source})`
+                                          : "Query Loki stream"}
+                                    </button>
+                                  ) : null}
+                                  {job.html_url ? (
+                                    <a
+                                      href={job.html_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                    >
+                                      GitHub job ↗
+                                    </a>
+                                  ) : null}
+                                </div>
                               </div>
-                            ) : null}
-                          </article>
-                        ))}
+
+                              {job.steps_summary.length > 0 ? (
+                                <div className="steps-strip">
+                                  {job.steps_summary.map((step, idx) => (
+                                    <span
+                                      key={`${job.id}-step-${step.number ?? idx}`}
+                                      className={`step-chip ${
+                                        step.conclusion === "failure" ? "step-failed" : ""
+                                      }`}
+                                    >
+                                      {step.number ? `${step.number}. ` : ""}
+                                      {step.name} ({step.conclusion ?? step.status})
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : null}
+
+                              {loadedStream ? (
+                                <div className="log-viewer-wrap">
+                                  <div className="log-viewer-label">
+                                    <span>
+                                      Normalized log stream ({loadedStream.source}) — untrusted
+                                      input
+                                    </span>
+                                    <span>{loadedStream.lines.length} lines</span>
+                                  </div>
+                                  <pre className="log-pre">{loadedStream.lines.join("\n")}</pre>
+                                </div>
+                              ) : job.log_excerpt ? (
+                                <div className="log-viewer-wrap">
+                                  <div className="log-viewer-label">
+                                    <span>Untrusted workflow log excerpt (redacted, bounded)</span>
+                                    <span>{job.loki_stream_label ?? "PostgreSQL excerpt"}</span>
+                                  </div>
+                                  <pre className="log-pre">{job.log_excerpt}</pre>
+                                </div>
+                              ) : null}
+                            </article>
+                          );
+                        })}
                       </div>
                     )}
                   </>

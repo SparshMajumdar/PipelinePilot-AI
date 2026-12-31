@@ -11,15 +11,13 @@ from typing import Any
 import httpx
 import jwt
 
+from app.services.log_normalizer import extract_bounded_excerpt, normalize_log_lines
+
 logger = logging.getLogger(__name__)
 
 GITHUB_API_BASE = "https://api.github.com"
 MAX_JOB_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap per job log download
-MAX_EXCERPT_CHARS = 4000
-MAX_EXCERPT_LINES = 60
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
-_GH_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z\s*")
 
 
 class GitHubAppError(RuntimeError):
@@ -55,39 +53,13 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
 
 
 def strip_ansi_and_timestamps(raw_text: str) -> list[str]:
-    """Normalize untrusted GitHub Actions log text into clean lines."""
-    cleaned = _ANSI_RE.sub("", raw_text).replace("\r\n", "\n").replace("\r", "\n")
-    lines: list[str] = []
-    for line in cleaned.split("\n"):
-        stripped = _GH_TS_RE.sub("", line)
-        if stripped:
-            lines.append(stripped)
-    return lines
+    """Normalize untrusted GitHub Actions log text into clean, redacted lines."""
+    return normalize_log_lines(raw_text)
 
 
 def extract_log_excerpt(raw_text: str) -> str:
-    """Return a bounded, human-readable failure excerpt from raw job logs."""
-    lines = strip_ansi_and_timestamps(raw_text)
-    if not lines:
-        return ""
-
-    error_indices = [
-        idx
-        for idx, line in enumerate(lines)
-        if "##[error]" in line or "ERR!" in line or "Error:" in line or "FAIL " in line
-    ]
-    if error_indices:
-        first_err = max(0, error_indices[0] - 5)
-        window = lines[first_err : first_err + MAX_EXCERPT_LINES]
-        if len(window) < 15:
-            window = lines[-MAX_EXCERPT_LINES:]
-    else:
-        window = lines[-MAX_EXCERPT_LINES:]
-
-    joined = "\n".join(window)
-    if len(joined) > MAX_EXCERPT_CHARS:
-        joined = joined[-MAX_EXCERPT_CHARS:]
-    return joined
+    """Return a bounded, redacted failure excerpt from raw job logs."""
+    return extract_bounded_excerpt(raw_text)
 
 
 class GitHubAppClient:

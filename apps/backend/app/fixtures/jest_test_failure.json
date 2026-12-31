@@ -1,0 +1,19 @@
+{
+  "name": "jest_test_failure",
+  "description": "Integration test assertion failure on POST /api/tickets/escalate",
+  "repository": "SparshMajumdar/Ticket_Flow_Software",
+  "workflow_name": "CI",
+  "head_branch": "fix/sla-priority-threshold",
+  "head_sha": "b2c3d4e5f60718293a4b5c6d7e8f901234567890",
+  "job": {
+    "name": "unit-and-api-tests",
+    "status": "completed",
+    "conclusion": "failure",
+    "steps_summary": [
+      { "number": 1, "name": "Checkout repository", "status": "completed", "conclusion": "success" },
+      { "number": 2, "name": "Setup Node.js", "status": "completed", "conclusion": "success" },
+      { "number": 3, "name": "Run integration tests", "status": "completed", "conclusion": "failure" }
+    ]
+  },
+  "raw_log": "2026-12-30T14:20:11.1000000Z > escalation-desk@1.4.0 test\n2026-12-30T14:20:12.5000000Z DEBUG: GITHUB_TOKEN=ghp_fakefixturetoken1234567890abcd\n2026-12-30T14:20:14.2200000Z FAIL tests/tickets.integration.test.js\n2026-12-30T14:20:14.2210000Z   ● POST /api/tickets/escalate › marks P1 tickets as breached after 15m\n2026-12-30T14:20:14.2220000Z     expect(received).toBe(expected) // Object.is equality\n2026-12-30T14:20:14.2225000Z     Expected: 201\n2026-12-30T14:20:14.2230000Z     Received: 422\n2026-12-30T14:20:14.2250000Z       at Object.<anonymous> (tests/tickets.integration.test.js:68:31)\n2026-12-30T14:20:14.3000000Z Tests:       1 failed, 18 passed, 19 total\n2026-12-30T14:20:14.3500000Z ##[error]Process completed with exit code 1.\n"
+}

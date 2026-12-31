@@ -21,6 +21,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database.base import Base
 
 if TYPE_CHECKING:
+    from app.models.error_event import ErrorEvent
     from app.models.pipeline_job import PipelineJob
 
 
@@ -64,4 +65,10 @@ class PipelineRun(Base):
         back_populates="pipeline_run",
         cascade="all, delete-orphan",
         order_by="PipelineJob.github_job_id",
+    )
+    error_events: Mapped[list[ErrorEvent]] = relationship(
+        "ErrorEvent",
+        back_populates="pipeline_run",
+        cascade="all, delete-orphan",
+        order_by="ErrorEvent.created_at",
     )

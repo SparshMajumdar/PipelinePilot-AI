@@ -3,8 +3,8 @@
 0. **Foundation (current):** monorepo, docs, minimal API/UI, local service configuration, baseline CI.
 1. **CI foundation:** Escalation Desk already has lint, unit/API/PostgreSQL integration, Docker validation, and release jobs. A separate manual-only workflow now provides reproducible synthetic failures without affecting ordinary CI.
 2. **GitHub integration (implemented):** signed `workflow_run` webhook, repository allowlist, PostgreSQL delivery deduplication, `pipeline_runs`/`pipeline_jobs` persistence, GitHub App RS256 authentication, workflow job and failed-log retrieval (with Loki push), and dashboard read endpoints (`/api/pipelines`, `/api/dashboard/metrics`) are implemented.
-3. **Logs and events (next):** structured error extraction, normalization, retention rules, and replayable fixtures.
-4. **Classification and routing:** JEV interface, labeled fixture benchmark, confidence thresholds, deterministic routing.
+3. **Logs and events (implemented):** Loki 14-day retention (`compactor` + `retention_period`), ANSI/timestamp normalization, secret redaction, deterministic `error_events` extraction and fingerprinting (`0003_error_events`), Loki stream query fallback, PostgreSQL retention purge policy, and replayable Escalation Desk failure fixtures (`/api/fixtures`, `/api/error-events`).
+4. **Classification and routing (next):** JEV interface, labeled fixture benchmark, confidence thresholds, deterministic routing.
 5. **Investigation:** typed LangGraph state, read-only tools, evidence tracking, bounded retries.
 6. **Remediation:** minimal patch proposals and isolated validation with allowlisted commands.
 7. **Human review and UI:** investigation detail, approvals, audit history, draft PR integration.

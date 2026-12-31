@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     github_app_id: str | None = None
     github_private_key_path: str | None = None
     github_private_key: SecretStr | None = None
+    log_retention_days: int = 14
+    event_retention_days: int = 30
 
     def resolve_private_key_pem(self) -> str | None:
         """Load the GitHub App PEM key from inline env or a resolved file path."""

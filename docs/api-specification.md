@@ -6,9 +6,14 @@ Prefix: `/api`. IDs are opaque UUIDs. List endpoints should add cursor paginatio
 |---|---|---|---|
 | POST | `/webhooks/github` | Verify HMAC, allowlist repository, and persist completed workflow-run delivery idempotently | Implemented |
 | GET | `/pipelines` | List stored pipeline runs | Implemented |
-| GET | `/pipelines/{id}` | Run details, jobs, steps, and bounded log excerpts | Implemented |
+| GET | `/pipelines/{id}` | Run details, jobs, steps, extracted error events, and bounded log excerpts | Implemented |
+| GET | `/pipelines/{id}/logs/{job_id}` | Query normalized job log stream from Loki (with PostgreSQL excerpt fallback) | Implemented |
 | POST | `/pipelines/{id}/sync` | Re-trigger background GitHub App job/log fetch for a run | Implemented |
 | GET | `/dashboard/metrics` | Dashboard aggregates and GitHub App readiness | Implemented |
+| GET | `/error-events` | List normalized, redacted error events with category/fingerprint/run filters | Implemented |
+| GET | `/fixtures` | List built-in replayable workflow failure fixtures | Implemented |
+| POST | `/fixtures/{fixture_name}/replay` | Replay a failure fixture through normalization, Loki push, and extraction | Implemented |
+| POST | `/retention/purge` | Preview (`dry_run=true`) or execute PostgreSQL log/event retention purge | Implemented |
 | GET | `/investigations` | List investigations | Planned |
 | GET | `/investigations/{id}` | Investigation, evidence and steps | Planned |
 | POST | `/investigations/{id}/run` | Request investigation | Planned |

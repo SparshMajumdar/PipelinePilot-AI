@@ -1,0 +1,18 @@
+{
+  "name": "docker_build_failure",
+  "description": "Docker build failure caused by missing lockfile package during npm ci",
+  "repository": "SparshMajumdar/Ticket_Flow_Software",
+  "workflow_name": "Docker Validation",
+  "head_branch": "chore/bump-express-rate-limit",
+  "head_sha": "c3d4e5f60718293a4b5c6d7e8f901234567890ab",
+  "job": {
+    "name": "docker-build",
+    "status": "completed",
+    "conclusion": "failure",
+    "steps_summary": [
+      { "number": 1, "name": "Checkout repository", "status": "completed", "conclusion": "success" },
+      { "number": 2, "name": "Build Docker image", "status": "completed", "conclusion": "failure" }
+    ]
+  },
+  "raw_log": "2026-12-30T15:01:02.0000000Z #8 [4/6] RUN npm ci --omit=dev\n2026-12-30T15:01:05.1200000Z #8 3.110 npm ERR! code EUSAGE\n2026-12-30T15:01:05.1210000Z #8 3.111 npm ERR! `npm ci` can only install packages when your package.json and package-lock.json are in sync.\n2026-12-30T15:01:05.1220000Z #8 3.112 npm ERR! Missing: express-rate-limit@7.5.0 from lock file\n2026-12-30T15:01:05.3000000Z ERROR [build 4/6] RUN npm ci --omit=dev: exit code: 1\n2026-12-30T15:01:05.3100000Z failed to solve: process \"/bin/sh -c npm ci --omit=dev\" did not complete successfully: exit code: 1\n2026-12-30T15:01:05.3200000Z ##[error]Process completed with exit code 1.\n"
+}

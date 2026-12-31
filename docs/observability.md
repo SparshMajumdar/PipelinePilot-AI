@@ -9,7 +9,7 @@ PipelinePilot's local Compose stack includes Prometheus for metrics, Loki for lo
 - Alloy discovers containers in the `pipelinepilot` Compose project, labels each stream with its Compose service name, and sends container stdout/stderr to Loki.
 - Grafana provisions Prometheus and Loki as data sources on startup.
 
-This setup collects PipelinePilot service logs. It does not yet retrieve GitHub Actions job logs; that is a separate product integration phase.
+This setup collects PipelinePilot service logs and stores normalized, secret-redacted GitHub Actions failure job logs pushed by the backend (`{service="pipelinepilot-github"}`). Loki enforces a 14-day (`336h`) retention period via its compactor in `infrastructure/observability/loki/config.yaml`.
 
 ## Start and inspect
 

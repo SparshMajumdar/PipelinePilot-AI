@@ -1,0 +1,18 @@
+{
+  "name": "postgres_migration_failure",
+  "description": "PostgreSQL integration job failure due to missing table before migration step",
+  "repository": "SparshMajumdar/Ticket_Flow_Software",
+  "workflow_name": "PostgreSQL Integration",
+  "head_branch": "feat/audit-trail-table",
+  "head_sha": "d4e5f60718293a4b5c6d7e8f901234567890abcd",
+  "job": {
+    "name": "postgres-integration",
+    "status": "completed",
+    "conclusion": "failure",
+    "steps_summary": [
+      { "number": 1, "name": "Start PostgreSQL service", "status": "completed", "conclusion": "success" },
+      { "number": 2, "name": "Run schema integration suite", "status": "completed", "conclusion": "failure" }
+    ]
+  },
+  "raw_log": "2026-12-30T15:30:10.0000000Z Connecting to postgresql://appuser:supersecretpass123@localhost:5432/escalation_desk\n2026-12-30T15:30:10.4500000Z error: relation \"ticket_audit_logs\" does not exist\n2026-12-30T15:30:10.4510000Z     at Parser.parseErrorMessage (node_modules/pg-protocol/dist/parser.js:287:98)\n2026-12-30T15:30:10.4600000Z ##[error]Process completed with exit code 1.\n"
+}
