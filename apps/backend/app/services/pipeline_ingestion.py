@@ -8,6 +8,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.orchestration import execute_investigation
+from app.agents.state import ELIGIBLE_INVESTIGATION_ROUTES
 from app.config import get_settings
 from app.database.connection import SessionLocal
 from app.models import ErrorEvent, PipelineJob, PipelineRun
@@ -213,8 +215,13 @@ async def ingest_pipeline_run(pipeline_run_id: uuid.UUID) -> None:
             run.log_status = "fetched"
             run.log_error = None
         await db.flush()
-        await classify_and_route_run(db, run)
+        cls_result = await classify_and_route_run(db, run)
         await db.commit()
+
+        if cls_result is not None and settings.investigation_auto_run:
+            _, inv = cls_result
+            if inv.route in ELIGIBLE_INVESTIGATION_ROUTES:
+                await execute_investigation(db, inv.id, is_retry=False)
 
 
 async def _upsert_failed_log_job(

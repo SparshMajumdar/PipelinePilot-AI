@@ -74,7 +74,7 @@ _RULES: tuple[_ErrorRule, ...] = (
         confidence=0.88,
         severity="error",
         pattern=re.compile(
-            r"(?:failed to solve|ERROR \[.*\]|COPY failed|pull access denied|docker compose.*failed)"
+            r"(?:failed to solve|ERROR \[.*\]|COPY failed|pull access denied|docker compose.*failed|Error response from daemon|failed to bind host port|address already in use)"
         ),
     ),
     _ErrorRule(

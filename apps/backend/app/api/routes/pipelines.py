@@ -10,6 +10,8 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.agents.orchestration import run_investigation_background
+from app.agents.state import ELIGIBLE_INVESTIGATION_ROUTES
 from app.api.routes.classifications import ClassificationOut, InvestigationOut
 from app.config import get_settings
 from app.database.connection import get_db
@@ -258,7 +260,7 @@ async def get_pipeline_detail(
             selectinload(PipelineRun.jobs),
             selectinload(PipelineRun.error_events),
             selectinload(PipelineRun.classification),
-            selectinload(PipelineRun.investigation),
+            selectinload(PipelineRun.investigation).selectinload(Investigation.steps),
         )
         .where(PipelineRun.id == pipeline_id)
     )
@@ -399,8 +401,10 @@ async def get_available_fixtures() -> FixtureListResponse:
 )
 async def replay_failure_fixture(
     fixture_name: str,
+    background_tasks: BackgroundTasks,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> PipelineRunSummaryOut:
+    settings = get_settings()
     try:
         run = await replay_fixture(db, fixture_name)
     except FixtureNotFoundError as exc:
@@ -414,6 +418,16 @@ async def replay_failure_fixture(
         ).scalar_one()
         or 0
     )
+    inv_row = (
+        await db.execute(select(Investigation).where(Investigation.pipeline_run_id == run.id))
+    ).scalar_one_or_none()
+    if (
+        inv_row is not None
+        and settings.investigation_auto_run
+        and inv_row.route in ELIGIBLE_INVESTIGATION_ROUTES
+    ):
+        background_tasks.add_task(run_investigation_background, inv_row.id)
+
     summary = PipelineRunSummaryOut.model_validate(run)
     summary.error_events_count = events_count
     return summary

@@ -9,6 +9,7 @@ from app.models import (  # noqa: F401
     ClassificationDecision,
     ErrorEvent,
     Investigation,
+    InvestigationStep,
     PipelineJob,
     PipelineRun,
     WebhookDelivery,

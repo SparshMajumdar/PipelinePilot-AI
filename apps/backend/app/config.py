@@ -31,6 +31,17 @@ class Settings(BaseSettings):
     jev_classifier_provider: str = "deterministic"
     jev_high_confidence_threshold: float = 0.80
     jev_medium_confidence_threshold: float = 0.50
+    llm_provider: str = "ollama"
+    ollama_base_url: str = "http://host.docker.internal:11434"
+    ollama_model: str = "qwen2.5-coder:7b"
+    llm_temperature: float = 0.1
+    llm_connect_timeout_seconds: float = 5.0
+    llm_request_timeout_seconds: float = 240.0
+    llm_max_tokens: int = 1024
+    llm_num_ctx: int = 3072
+    investigation_max_retries: int = 2
+    investigation_timeout_seconds: float = 900.0
+    investigation_auto_run: bool = True
 
     def resolve_private_key_pem(self) -> str | None:
         """Load the GitHub App PEM key from inline env or a resolved file path."""

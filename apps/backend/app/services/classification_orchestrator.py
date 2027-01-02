@@ -107,25 +107,29 @@ async def classify_and_route_run(
     )
     cls_id = (await db.execute(cls_stmt)).scalar_one()
 
+    inv_state = "human_triage" if routing.requires_human_triage else "pending"
     inv_stmt = (
         insert(Investigation)
         .values(
             id=uuid.uuid4(),
             pipeline_run_id=run.id,
             classification_id=cls_id,
-            state=routing.investigation_state,
+            state=inv_state,
             route=routing.route,
             category=classification.category,
             confidence=classification.confidence,
+            max_retries=settings.investigation_max_retries,
         )
         .on_conflict_do_update(
             index_elements=[Investigation.pipeline_run_id],
             set_={
                 "classification_id": cls_id,
-                "state": routing.investigation_state,
+                "state": inv_state,
                 "route": routing.route,
                 "category": classification.category,
                 "confidence": classification.confidence,
+                "max_retries": settings.investigation_max_retries,
+                "error_message": None,
             },
         )
         .returning(Investigation.id)

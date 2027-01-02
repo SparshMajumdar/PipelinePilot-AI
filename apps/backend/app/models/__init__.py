@@ -1,4 +1,8 @@
-from app.models.classification import ClassificationDecision, Investigation
+from app.models.classification import (
+    ClassificationDecision,
+    Investigation,
+    InvestigationStep,
+)
 from app.models.error_event import ErrorEvent
 from app.models.pipeline_job import PipelineJob
 from app.models.pipeline_run import PipelineRun
@@ -8,6 +12,7 @@ __all__ = [
     "ClassificationDecision",
     "ErrorEvent",
     "Investigation",
+    "InvestigationStep",
     "PipelineJob",
     "PipelineRun",
     "WebhookDelivery",

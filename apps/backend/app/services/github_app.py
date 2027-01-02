@@ -11,13 +11,20 @@ from typing import Any
 import httpx
 import jwt
 
-from app.services.log_normalizer import extract_bounded_excerpt, normalize_log_lines
+from app.services.log_normalizer import (
+    extract_bounded_excerpt,
+    normalize_log_lines,
+    redact_secrets,
+)
 
 logger = logging.getLogger(__name__)
 
 GITHUB_API_BASE = "https://api.github.com"
 MAX_JOB_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap per job log download
+MAX_READ_FILE_BYTES = 48 * 1024  # 48 KiB hard cap per repo file read
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SENSITIVE_PATH_RE = re.compile(r"(?i)(?:^|/)(?:\.env(?:\..+)?|.*\.pem|.*\.key|id_rsa.*|secrets?/.*)$")
 
 
 class GitHubAppError(RuntimeError):
@@ -221,3 +228,130 @@ class GitHubAppClient:
                     chunks.append(chunk)
                     total += len(chunk)
                 return b"".join(chunks).decode("utf-8", errors="replace")
+
+    async def fetch_repository_tree(
+        self,
+        repo_full_name: str,
+        ref_sha: str,
+        *,
+        max_paths: int = 400,
+    ) -> list[str]:
+        """Read-only listing of repository file paths at ref_sha."""
+        repo = _validate_repo_name(repo_full_name)
+        if not _SAFE_REF_RE.match(ref_sha):
+            raise GitHubAppError(f"Invalid git ref: {ref_sha!r}")
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token = await self.get_installation_token(client, repo)
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+            resp = await self._request_with_retry(
+                client,
+                "GET",
+                f"{self._api_base}/repos/{repo}/git/trees/{ref_sha}?recursive=1",
+                headers,
+            )
+            if resp.status_code != 200:
+                raise GitHubAppError(
+                    f"Failed to read repo tree at {ref_sha} (HTTP {resp.status_code})"
+                )
+            tree = resp.json().get("tree", [])
+            paths: list[str] = []
+            for entry in tree:
+                if entry.get("type") != "blob":
+                    continue
+                path = str(entry.get("path", ""))
+                if not path or "node_modules/" in path or path.startswith(".git/"):
+                    continue
+                if _SENSITIVE_PATH_RE.search(path):
+                    continue
+                paths.append(path)
+                if len(paths) >= max_paths:
+                    break
+            return paths
+
+    async def fetch_file_content(
+        self,
+        repo_full_name: str,
+        file_path: str,
+        ref_sha: str,
+        *,
+        max_bytes: int = MAX_READ_FILE_BYTES,
+    ) -> str:
+        """Read-only bounded fetch of a single repository file, redacted of secrets."""
+        repo = _validate_repo_name(repo_full_name)
+        if not _SAFE_REF_RE.match(ref_sha):
+            raise GitHubAppError(f"Invalid git ref: {ref_sha!r}")
+
+        clean_path = file_path.strip().lstrip("/")
+        if (
+            not clean_path
+            or ".." in clean_path.split("/")
+            or _SENSITIVE_PATH_RE.search(clean_path)
+        ):
+            raise GitHubAppError(f"Blocked or invalid repository file path: {file_path!r}")
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token = await self.get_installation_token(client, repo)
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github.raw+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+            resp = await self._request_with_retry(
+                client,
+                "GET",
+                f"{self._api_base}/repos/{repo}/contents/{clean_path}?ref={ref_sha}",
+                headers,
+            )
+            if resp.status_code != 200:
+                raise GitHubAppError(
+                    f"Failed to read {clean_path} at {ref_sha} (HTTP {resp.status_code})"
+                )
+            raw_bytes = resp.content[:max_bytes]
+            text = raw_bytes.decode("utf-8", errors="replace")
+            return redact_secrets(text)
+
+    async def fetch_commit_summary(
+        self, repo_full_name: str, ref_sha: str
+    ) -> dict[str, Any]:
+        """Read-only summary of commit message and changed file names."""
+        repo = _validate_repo_name(repo_full_name)
+        if not _SAFE_REF_RE.match(ref_sha):
+            raise GitHubAppError(f"Invalid git ref: {ref_sha!r}")
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token = await self.get_installation_token(client, repo)
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            }
+            resp = await self._request_with_retry(
+                client,
+                "GET",
+                f"{self._api_base}/repos/{repo}/commits/{ref_sha}",
+                headers,
+            )
+            if resp.status_code != 200:
+                raise GitHubAppError(
+                    f"Failed to read commit {ref_sha} (HTTP {resp.status_code})"
+                )
+            body = resp.json()
+            commit_obj = body.get("commit", {})
+            files = body.get("files", [])[:30]
+            return {
+                "sha": ref_sha,
+                "message": redact_secrets(str(commit_obj.get("message", ""))[:500]),
+                "changed_files": [
+                    {
+                        "filename": str(f.get("filename", "")),
+                        "status": str(f.get("status", "")),
+                    }
+                    for f in files
+                    if not _SENSITIVE_PATH_RE.search(str(f.get("filename", "")))
+                ],
+            }

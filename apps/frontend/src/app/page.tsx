@@ -4,14 +4,37 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 type ApiStatus = "checking" | "connected" | "unavailable";
 type FeedState = "loading" | "ready" | "error";
-type ActiveTab = "overview" | "runs" | "investigations";
+type ActiveTab = "overview" | "runs" | "events" | "investigations" | "agents";
 type RunFilter = "all" | "failed" | "success";
 type RouteFilter = "all" | "category_investigation" | "general_investigation" | "human_triage";
+type EventCategoryFilter = string;
 
 interface HealthResponse {
   status?: string;
   service?: string;
   version?: string;
+}
+
+interface LLMStatusInfo {
+  provider: string;
+  model: string;
+  base_url: string;
+  reachable: boolean;
+  model_available: boolean;
+  error: string | null;
+  temperature: number;
+  connect_timeout_seconds: number;
+  request_timeout_seconds: number;
+  max_tokens: number;
+  num_ctx: number;
+}
+
+interface AgentsStatusInfo {
+  prompt_version: string;
+  registered_agents: string[];
+  read_only_tools: string[];
+  auto_run_enabled: boolean;
+  state_counts: Record<string, number>;
 }
 
 interface DashboardMetrics {
@@ -71,6 +94,26 @@ interface ClassificationDecision {
   updated_at: string;
 }
 
+interface InvestigationStep {
+  id: string;
+  step_order: number;
+  agent_name: string;
+  status: string;
+  summary: string;
+  findings: Record<string, unknown>;
+  evidence_refs: Array<{ source_type?: string; reference?: string; excerpt?: string }>;
+  duration_ms: number | null;
+  error_message: string | null;
+  created_at: string;
+}
+
+interface ProposedChange {
+  file_path: string;
+  original_snippet?: string;
+  proposed_snippet: string;
+  rationale: string;
+}
+
 interface InvestigationRecord {
   id: string;
   pipeline_run_id: string;
@@ -80,6 +123,25 @@ interface InvestigationRecord {
   category: string;
   confidence: number;
   hypothesis: string | null;
+  retry_count: number;
+  max_retries: number;
+  current_node: string | null;
+  agent_findings: Record<string, unknown>;
+  evidence_references: Array<{ source_type?: string; reference?: string; excerpt?: string }>;
+  root_cause: string | null;
+  root_cause_confidence: number | null;
+  is_confirmed: boolean;
+  affected_files: string[];
+  proposed_changes: ProposedChange[];
+  explanation: string | null;
+  validation_recommendations: string[];
+  risks: string[];
+  model_provider: string | null;
+  model_name: string | null;
+  prompt_version: string | null;
+  execution_duration_ms: number | null;
+  error_message: string | null;
+  steps?: InvestigationStep[];
   created_at: string;
   updated_at: string;
 }
@@ -196,6 +258,22 @@ function routeTone(route: string | null): string {
   if (route === "category_investigation") return "tone-success";
   if (route === "general_investigation") return "tone-pending";
   if (route === "human_triage") return "tone-failure";
+  return "tone-info";
+}
+
+function investigationStateTone(state: string | null): string {
+  if (state === "completed") return "tone-success";
+  if (state === "failed" || state === "human_triage") return "tone-failure";
+  if (
+    state === "pending" ||
+    state === "waiting_for_llm" ||
+    state === "insufficient_evidence" ||
+    state === "running" ||
+    state?.startsWith("analyzing_") ||
+    state === "synthesizing"
+  ) {
+    return "tone-pending";
+  }
   return "tone-info";
 }
 
@@ -374,17 +452,36 @@ function IconLock() {
   );
 }
 
+function IconCpu() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="4" y="4" width="8" height="8" rx="1.4" stroke="currentColor" strokeWidth="1.4" />
+      <rect x="6.5" y="6.5" width="3" height="3" rx="0.5" fill="currentColor" />
+      <path
+        d="M6 1.8v2.2M10 1.8v2.2M6 12v2.2M10 12v2.2M1.8 6H4M1.8 10H4M12 6h2.2M12 10h2.2"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 export default function Home() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const [runFilter, setRunFilter] = useState<RunFilter>("all");
   const [routeFilter, setRouteFilter] = useState<RouteFilter>("all");
+  const [eventCategoryFilter, setEventCategoryFilter] = useState<EventCategoryFilter>("all");
 
   const [apiStatus, setApiStatus] = useState<ApiStatus>("checking");
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [apiInfo, setApiInfo] = useState<{ service: string; version: string } | null>(null);
+  const [llmStatus, setLlmStatus] = useState<LLMStatusInfo | null>(null);
+  const [agentsStatus, setAgentsStatus] = useState<AgentsStatusInfo | null>(null);
 
   const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
   const [runs, setRuns] = useState<PipelineRunSummary[]>([]);
+  const [errorEvents, setErrorEvents] = useState<ErrorEventRecord[]>([]);
   const [investigations, setInvestigations] = useState<InvestigationRecord[]>([]);
   const [fixtures, setFixtures] = useState<FixtureInfo[]>([]);
   const [selectedFixture, setSelectedFixture] = useState<string>("");
@@ -396,6 +493,7 @@ export default function Home() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [syncingRunId, setSyncingRunId] = useState<string | null>(null);
   const [reclassifyingId, setReclassifyingId] = useState<string | null>(null);
+  const [retryingInvId, setRetryingInvId] = useState<string | null>(null);
   const [jobStreams, setJobStreams] = useState<Record<string, JobLogStream>>({});
   const [loadingJobStreamId, setLoadingJobStreamId] = useState<string | null>(null);
 
@@ -465,24 +563,37 @@ export default function Home() {
         });
 
         try {
-          const [metricsResp, runsResp, invResp, fixturesResp] = await Promise.all([
-            fetch(`${apiBase}/api/dashboard/metrics`, {
-              signal: controller.signal,
-              headers: { Accept: "application/json" },
-            }),
-            fetch(`${apiBase}/api/pipelines?limit=50`, {
-              signal: controller.signal,
-              headers: { Accept: "application/json" },
-            }),
-            fetch(`${apiBase}/api/investigations?limit=50`, {
-              signal: controller.signal,
-              headers: { Accept: "application/json" },
-            }),
-            fetch(`${apiBase}/api/fixtures`, {
-              signal: controller.signal,
-              headers: { Accept: "application/json" },
-            }),
-          ]);
+          const [metricsResp, runsResp, invResp, fixturesResp, llmResp, eventsResp, agentsResp] =
+            await Promise.all([
+              fetch(`${apiBase}/api/dashboard/metrics`, {
+                signal: controller.signal,
+                headers: { Accept: "application/json" },
+              }),
+              fetch(`${apiBase}/api/pipelines?limit=50`, {
+                signal: controller.signal,
+                headers: { Accept: "application/json" },
+              }),
+              fetch(`${apiBase}/api/investigations?limit=50`, {
+                signal: controller.signal,
+                headers: { Accept: "application/json" },
+              }),
+              fetch(`${apiBase}/api/fixtures`, {
+                signal: controller.signal,
+                headers: { Accept: "application/json" },
+              }),
+              fetch(`${apiBase}/api/llm/status`, {
+                signal: controller.signal,
+                headers: { Accept: "application/json" },
+              }),
+              fetch(`${apiBase}/api/error-events?limit=50`, {
+                signal: controller.signal,
+                headers: { Accept: "application/json" },
+              }),
+              fetch(`${apiBase}/api/agents/status`, {
+                signal: controller.signal,
+                headers: { Accept: "application/json" },
+              }),
+            ]);
           if (controller.signal.aborted) return;
           if (!metricsResp.ok || !runsResp.ok) {
             setFeedState("error");
@@ -508,6 +619,23 @@ export default function Home() {
               setSelectedFixture(fixturesData.items[0].name);
             }
           }
+
+          if (llmResp.ok) {
+            setLlmStatus((await llmResp.json()) as LLMStatusInfo);
+          }
+
+          if (eventsResp.ok) {
+            const evData = (await eventsResp.json()) as {
+              items: ErrorEventRecord[];
+              total: number;
+            };
+            setErrorEvents(evData.items);
+          }
+
+          if (agentsResp.ok) {
+            setAgentsStatus((await agentsResp.json()) as AgentsStatusInfo);
+          }
+
           setFeedState("ready");
 
           if (selectedRunId) {
@@ -588,6 +716,23 @@ export default function Home() {
     }
   };
 
+  const handleRetryInvestigation = async (invId: string) => {
+    setRetryingInvId(invId);
+    try {
+      const resp = await fetch(`${apiBase}/api/investigations/${invId}/retry`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      if (resp.ok) {
+        window.setTimeout(() => {
+          refreshConsole();
+        }, 1500);
+      }
+    } finally {
+      setRetryingInvId(null);
+    }
+  };
+
   const handleReplayFixture = async () => {
     if (!selectedFixture || replaying) return;
     setReplaying(true);
@@ -647,6 +792,7 @@ export default function Home() {
     unavailable: "API unavailable",
   }[apiStatus];
 
+  const llmReady = Boolean(llmStatus?.reachable && llmStatus?.model_available);
   const hasRuns = (metrics?.total_runs ?? 0) > 0;
   const githubAppReady = Boolean(metrics?.github_app_configured);
   const monitoredRepo = metrics?.allowed_repository ?? "Escalation Desk";
@@ -666,10 +812,18 @@ export default function Home() {
     return inv.route === routeFilter;
   });
 
+  const eventCategories = Array.from(new Set(errorEvents.map((ev) => ev.category)));
+  const filteredErrorEvents = errorEvents.filter((ev) => {
+    if (eventCategoryFilter === "all") return true;
+    return ev.category === eventCategoryFilter;
+  });
+
   const breadcrumbLabel = {
     overview: "Overview",
     runs: "Pipeline runs",
+    events: "Error events",
     investigations: "Investigations",
+    agents: "Agents & LLM",
   }[activeTab];
 
   const pipelineStages = [
@@ -703,12 +857,179 @@ export default function Home() {
     },
     {
       num: "05",
-      title: "Human gate",
-      detail: "LangGraph diagnosis, sandbox check, and approval before PR.",
-      badge: "Policy",
-      state: "gate",
+      title: "Root cause AI",
+      detail: "LangGraph multi-agent diagnosis & read-only fix proposals.",
+      badge: llmReady ? "Ready" : "LLM",
+      state: llmReady ? "ready" : "gate",
     },
   ] as const;
+
+  const renderInvestigationReport = (inv: InvestigationRecord) => {
+    const canRetry =
+      (inv.route === "category_investigation" || inv.route === "general_investigation") &&
+      inv.retry_count < inv.max_retries &&
+      !inv.state.startsWith("analyzing_") &&
+      inv.state !== "running" &&
+      inv.state !== "synthesizing";
+
+    const steps = inv.steps ?? [];
+
+    return (
+      <section className="ai-report-card" aria-label="AI Root Cause Investigation Report">
+        <div className="ai-report-head">
+          <div className="event-badges">
+            <span className={`status-badge ${investigationStateTone(inv.state)}`}>
+              status: {inv.state}
+            </span>
+            {inv.root_cause_confidence !== null ? (
+              <span className="event-confidence">
+                confidence {Math.round(inv.root_cause_confidence * 100)}%
+              </span>
+            ) : null}
+            {inv.root_cause ? (
+              <span className={`status-badge ${inv.is_confirmed ? "tone-success" : "tone-pending"}`}>
+                {inv.is_confirmed ? "confirmed cause" : "hypothesis"}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="detail-actions">
+            {canRetry ? (
+              <button
+                type="button"
+                className="action-btn"
+                disabled={retryingInvId === inv.id}
+                onClick={() => void handleRetryInvestigation(inv.id)}
+              >
+                <IconRefresh />
+                {retryingInvId === inv.id
+                  ? "Retrying..."
+                  : inv.state === "pending" || inv.state === "waiting_for_llm"
+                    ? "Run / Resume AI"
+                    : `Retry (${inv.retry_count}/${inv.max_retries})`}
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="ai-report-body">
+          <div className="ai-meta-strip">
+            <span>route: {inv.route}</span>
+            {inv.model_name ? (
+              <span>
+                model: {inv.model_provider}/{inv.model_name}
+              </span>
+            ) : null}
+            {inv.prompt_version ? <span>prompts: {inv.prompt_version}</span> : null}
+            {inv.execution_duration_ms ? <span>duration: {inv.execution_duration_ms} ms</span> : null}
+            <span>
+              retries: {inv.retry_count}/{inv.max_retries}
+            </span>
+            {inv.current_node ? <span>node: {inv.current_node}</span> : null}
+          </div>
+
+          {inv.error_message ? (
+            <div className="detail-alert">
+              <strong>Investigation notice:</strong> {inv.error_message}
+            </div>
+          ) : null}
+
+          {inv.root_cause ? (
+            <div>
+              <h4 className="events-section-title">Root cause</h4>
+              <p className="ai-root-cause">{inv.root_cause}</p>
+              {inv.explanation ? <p className="ai-explanation">{inv.explanation}</p> : null}
+            </div>
+          ) : null}
+
+          {inv.affected_files.length > 0 ? (
+            <div>
+              <h4 className="events-section-title">Affected files</h4>
+              <div className="event-tags" style={{ marginTop: "6px" }}>
+                {inv.affected_files.map((fp) => (
+                  <span key={fp} className="event-tag">
+                    {fp}
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {inv.proposed_changes.length > 0 ? (
+            <div className="events-section">
+              <h4 className="events-section-title">
+                Suggested code correction (proposal only · human approval required)
+              </h4>
+              {inv.proposed_changes.map((chg, idx) => (
+                <div key={`${chg.file_path}-${idx}`} className="proposal-card">
+                  <div className="proposal-head">
+                    <strong>{chg.file_path}</strong>
+                    <span className="status-badge tone-pending">Proposal only</span>
+                  </div>
+                  <p className="agent-step-summary">{chg.rationale}</p>
+                  <div className="proposal-diff-grid">
+                    {chg.original_snippet ? (
+                      <pre className="proposal-pre before">{chg.original_snippet}</pre>
+                    ) : null}
+                    <pre className="proposal-pre after">{chg.proposed_snippet}</pre>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {inv.validation_recommendations.length > 0 || inv.risks.length > 0 ? (
+            <div className="two-col-lists">
+              {inv.validation_recommendations.length > 0 ? (
+                <div>
+                  <h4 className="events-section-title">Validation recommendations</h4>
+                  <ul className="compact-ul">
+                    {inv.validation_recommendations.map((rec, idx) => (
+                      <li key={`val-${idx}`}>{rec}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {inv.risks.length > 0 ? (
+                <div>
+                  <h4 className="events-section-title">Risks &amp; side effects</h4>
+                  <ul className="compact-ul">
+                    {inv.risks.map((risk, idx) => (
+                      <li key={`risk-${idx}`}>{risk}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {steps.length > 0 ? (
+            <div className="events-section">
+              <h4 className="events-section-title">Agent execution progress ({steps.length})</h4>
+              <div className="agents-timeline">
+                {steps.map((step) => (
+                  <div key={step.id} className="agent-step-card">
+                    <div className="agent-step-top">
+                      <strong>
+                        {step.step_order}. {step.agent_name}
+                      </strong>
+                      <span className={`status-badge ${investigationStateTone(step.status)}`}>
+                        {step.status}
+                      </span>
+                    </div>
+                    <p className="agent-step-summary">{step.summary}</p>
+                    {step.duration_ms ? (
+                      <span className="run-stage-sub">{step.duration_ms} ms</span>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </section>
+    );
+  };
 
   const renderRunDetailPanel = () => {
     if (!selectedRunId) return null;
@@ -779,7 +1100,7 @@ export default function Home() {
 
         <div className="detail-body">
           {detailLoading && !selectedDetail ? (
-            <p>Loading workflow jobs, classification decision, and log excerpts...</p>
+            <p>Loading workflow jobs, classification decision, AI investigation, and log excerpts...</p>
           ) : !selectedDetail ? (
             <div className="detail-alert">
               Unable to load job details for this pipeline run.
@@ -835,6 +1156,10 @@ export default function Home() {
                   </p>
                 </div>
               ) : null}
+
+              {selectedDetail.investigation
+                ? renderInvestigationReport(selectedDetail.investigation)
+                : null}
 
               {selectedDetail.error_events.length > 0 ? (
                 <div className="events-section">
@@ -1033,6 +1358,21 @@ export default function Home() {
 
             <button
               type="button"
+              className={`nav-item ${activeTab === "events" ? "nav-active" : ""}`}
+              aria-current={activeTab === "events" ? "page" : undefined}
+              onClick={() => setActiveTab("events")}
+            >
+              <span className="nav-icon">
+                <IconAlert />
+              </span>
+              Error events
+              {metrics?.error_events_count ? (
+                <span className="nav-count">{metrics.error_events_count}</span>
+              ) : null}
+            </button>
+
+            <button
+              type="button"
               className={`nav-item ${activeTab === "investigations" ? "nav-active" : ""}`}
               aria-current={activeTab === "investigations" ? "page" : undefined}
               onClick={() => setActiveTab("investigations")}
@@ -1043,6 +1383,23 @@ export default function Home() {
               Investigations
               {metrics?.investigations ? (
                 <span className="nav-count">{metrics.investigations}</span>
+              ) : null}
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "agents" ? "nav-active" : ""}`}
+              aria-current={activeTab === "agents" ? "page" : undefined}
+              onClick={() => setActiveTab("agents")}
+            >
+              <span className="nav-icon">
+                <IconCpu />
+              </span>
+              Agents &amp; LLM
+              {llmStatus ? (
+                <span className={`nav-count ${llmReady ? "ok" : "off"}`}>
+                  {llmReady ? "ready" : "offline"}
+                </span>
               ) : null}
             </button>
 
@@ -1069,13 +1426,22 @@ export default function Home() {
 
           <div className="env-strip">
             <div className="env-identity">
-              <span className="env-dot" aria-hidden="true" />
+              <span
+                className={`env-dot ${
+                  apiStatus === "connected"
+                    ? "online"
+                    : apiStatus === "unavailable"
+                      ? "offline"
+                      : ""
+                }`}
+                aria-hidden="true"
+              />
               <div>
                 <strong>Local workspace</strong>
                 <span>{apiInfo?.service ?? "pipelinepilot-api"}</span>
               </div>
             </div>
-            <span className="env-version">v{apiInfo?.version ?? "0.1.0"}</span>
+            <span className="env-version">Ph5 · v{apiInfo?.version ?? "0.1.0"}</span>
           </div>
         </div>
       </aside>
@@ -1092,6 +1458,20 @@ export default function Home() {
           </div>
 
           <div className="topbar-controls">
+            {llmStatus ? (
+              <div
+                className={`connection-pill ${
+                  llmReady ? "connection-connected" : "connection-unavailable"
+                }`}
+                title={llmStatus.error ?? `Ollama ${llmStatus.model} at ${llmStatus.base_url}`}
+              >
+                <span className="connection-dot" aria-hidden="true" />
+                <span>
+                  {llmStatus.model} · {llmReady ? "ready" : "offline"}
+                </span>
+              </div>
+            ) : null}
+
             <div
               className={`connection-pill connection-${apiStatus}`}
               role="status"
@@ -1128,8 +1508,8 @@ export default function Home() {
                   </div>
                   <h1>CI failure triage console</h1>
                   <p className="page-subtitle">
-                    Deterministic webhook ingestion, JEV failure classification, policy routing, and
-                    human-reviewed remediations for Escalation Desk.
+                    Deterministic webhook ingestion, JEV routing, LangGraph root-cause
+                    investigations, and human-reviewed proposals for Escalation Desk.
                   </p>
                 </div>
 
@@ -1221,22 +1601,29 @@ export default function Home() {
                     </div>
                     <div>
                       <div className="kicker-row">
-                        Control plane · Phase 4 classification &amp; routing
+                        Control plane · Phase 5 agentic root cause investigation
                       </div>
                       <h2 id="architecture-title">
-                        Evidence first, deterministic routing, human merge authority
+                        Evidence first, read-only agent analysis, human merge authority
                       </h2>
                       <p id="repo-connect-note">
-                        Extracted <code>error_events</code> are scored by the JEV classifier and
-                        routed deterministically by confidence thresholds and security policy gates.
+                        Eligible classified failures run through LangGraph specialists (Log, Code,
+                        Dependency, Infrastructure, Root Cause) powered by{" "}
+                        <code>{llmStatus?.model ?? "qwen2.5-coder:7b"}</code>.
                       </p>
                     </div>
                   </div>
 
                   <div className="endpoint-box" aria-label="Backend endpoint diagnostics">
                     <div className="endpoint-row">
-                      <span className="endpoint-label">API origin</span>
-                      <span className="endpoint-value">{apiBase}</span>
+                      <span className="endpoint-label">LLM runtime</span>
+                      <span className="endpoint-value">
+                        {llmStatus
+                          ? `${llmStatus.provider} · ${llmStatus.model} (${
+                              llmReady ? "online" : "offline"
+                            })`
+                          : statusText}
+                      </span>
                     </div>
                     <div className="endpoint-row">
                       <span className="endpoint-label">Routing breakdown</span>
@@ -1251,7 +1638,7 @@ export default function Home() {
                       <span className="endpoint-value">
                         {metrics
                           ? metrics.github_app_configured
-                            ? "Configured"
+                            ? "Configured (read-only)"
                             : "Not configured"
                           : statusText}
                       </span>
@@ -1335,7 +1722,7 @@ export default function Home() {
                     </div>
                     <div className="metric-value">{metrics?.investigations ?? "—"}</div>
                     <div className="metric-caption">
-                      Classified and routed failures ready for investigation
+                      Root cause investigations grounded in logs and code
                     </div>
                   </article>
 
@@ -1436,7 +1823,7 @@ export default function Home() {
                       <strong>No workflow deliveries received yet</strong>
                       <p>
                         Trigger a GitHub Actions workflow or replay a built-in fixture above to
-                        inspect JEV classification, routing decisions, and extracted error events.
+                        inspect JEV classification, LangGraph analysis, and root-cause proposals.
                       </p>
                       <div className="empty-endpoint-hint">
                         Health verified at {apiBase}/health
@@ -1518,10 +1905,10 @@ export default function Home() {
                         <IconCheck />
                       </span>
                       <div className="guardrail-copy">
-                        <strong>Deterministic policy router</strong>
+                        <strong>Read-only investigation tools</strong>
                         <span>
-                          Confidence thresholds (&ge;0.80 category, &ge;0.50 general, &lt;0.50 human
-                          triage) run independently of any LLM.
+                          LangGraph agents read Loki logs and GitHub files/commits only; zero branch
+                          writes or shell execution.
                         </span>
                       </div>
                     </li>
@@ -1531,10 +1918,10 @@ export default function Home() {
                         <IconCheck />
                       </span>
                       <div className="guardrail-copy">
-                        <strong>Security escalation gate</strong>
+                        <strong>Prompt-injection isolation</strong>
                         <span>
-                          Credential leaks or prompt-injection markers inside logs always escalate
-                          to human_triage regardless of score.
+                          System prompts are backend-controlled; logs and code are wrapped as
+                          untrusted data with secret redaction.
                         </span>
                       </div>
                     </li>
@@ -1544,10 +1931,10 @@ export default function Home() {
                         <IconCheck />
                       </span>
                       <div className="guardrail-copy">
-                        <strong>Secret redaction &amp; retention</strong>
+                        <strong>Security &amp; confidence gates</strong>
                         <span>
-                          Tokens and passwords are scrubbed before Loki (14d retention) or
-                          PostgreSQL persistence.
+                          Security signals and low-confidence failures route directly to human
+                          triage without agent execution.
                         </span>
                       </div>
                     </li>
@@ -1559,8 +1946,7 @@ export default function Home() {
                       <div className="guardrail-copy">
                         <strong>Human merge authority</strong>
                         <span>
-                          No autonomous merges or deployments. Engineers review evidence and draft
-                          PRs.
+                          All generated code fixes are stored as reviewable proposals only.
                         </span>
                       </div>
                     </li>
@@ -1580,8 +1966,8 @@ export default function Home() {
                   </div>
                   <h1>Pipeline runs</h1>
                   <p className="page-subtitle">
-                    Inspect completed workflow deliveries, job logs, Loki streams, and extracted
-                    error events.
+                    Inspect completed workflow deliveries, job logs, Loki streams, and AI root
+                    cause proposals.
                   </p>
                 </div>
 
@@ -1704,18 +2090,292 @@ export default function Home() {
 
               {renderRunDetailPanel()}
             </>
+          ) : activeTab === "events" ? (
+            <>
+              <section className="page-header">
+                <div>
+                  <div className="eyebrow">
+                    <span className="eyebrow-pip" aria-hidden="true" />
+                    Log normalization &amp; extraction
+                  </div>
+                  <h1>Error events</h1>
+                  <p className="page-subtitle">
+                    Normalized, secret-redacted failure events extracted deterministically from
+                    failed job logs and linked to Loki streams.
+                  </p>
+                </div>
+
+                <div className="filter-tabs" role="group" aria-label="Filter by error category">
+                  {["all", ...eventCategories].map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      className={`filter-tab ${eventCategoryFilter === cat ? "active" : ""}`}
+                      onClick={() => setEventCategoryFilter(cat)}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <section className="panel-card">
+                <div className="panel-header">
+                  <div className="panel-title-group">
+                    <h2>Extracted events ({filteredErrorEvents.length})</h2>
+                    <p>Click any event to inspect its parent pipeline run, logs, and AI diagnosis</p>
+                  </div>
+                </div>
+
+                <div className="table-header-row" aria-hidden="true">
+                  <span>Title &amp; Step</span>
+                  <span>Category &amp; Fingerprint</span>
+                  <span>Confidence</span>
+                  <span>Loki &amp; Time</span>
+                </div>
+
+                {filteredErrorEvents.length === 0 ? (
+                  <div className="activity-empty">
+                    <strong>No extracted error events yet</strong>
+                    <p>
+                      Failed GitHub Actions workflows or replayed fixtures produce structured error
+                      events here.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="runs-list">
+                    {filteredErrorEvents.map((ev) => (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        className={`run-row ${selectedRunId === ev.pipeline_run_id ? "selected" : ""}`}
+                        onClick={() => handleOpenInvestigationRun(ev.pipeline_run_id)}
+                      >
+                        <div className="run-primary">
+                          <strong>{ev.title}</strong>
+                          <span>{ev.failed_step ?? "Workflow job failure"}</span>
+                        </div>
+
+                        <div className="run-branch">
+                          <span className="event-category">{ev.category}</span>
+                          <span>fp:{ev.fingerprint.slice(0, 12)}</span>
+                        </div>
+
+                        <div className="run-stage-meta">
+                          <strong>{Math.round(ev.confidence * 100)}%</strong>
+                          <span className="run-stage-sub">{ev.severity}</span>
+                        </div>
+
+                        <div className="run-stage-meta">
+                          <span className={`status-badge ${ev.loki_reference ? "tone-success" : "tone-info"}`}>
+                            {ev.loki_reference ? "Loki linked" : "PostgreSQL"}
+                          </span>
+                          <span className="run-stage-sub">
+                            {formatRelativeTime(ev.created_at)}
+                          </span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {renderRunDetailPanel()}
+            </>
+          ) : activeTab === "agents" ? (
+            <>
+              <section className="page-header">
+                <div>
+                  <div className="eyebrow">
+                    <span className="eyebrow-pip" aria-hidden="true" />
+                    LangGraph &amp; local Ollama runtime
+                  </div>
+                  <h1>Agents &amp; LLM runtime</h1>
+                  <p className="page-subtitle">
+                    Read-only investigation agents, versioned backend prompts, and local Ollama
+                    health configuration.
+                  </p>
+                </div>
+
+                <div className="header-actions">
+                  <button
+                    type="button"
+                    className="action-btn"
+                    disabled={apiStatus !== "connected" || benchmarkLoading}
+                    onClick={() => void handleRunBenchmark()}
+                  >
+                    {benchmarkLoading
+                      ? "Running benchmark..."
+                      : benchmark
+                        ? "Hide JEV benchmark"
+                        : "Run JEV benchmark"}
+                  </button>
+                </div>
+              </section>
+
+              <section className="workspace-grid">
+                <div className="panel-card">
+                  <div className="panel-header">
+                    <div className="panel-title-group">
+                      <h2>LLM Runtime ({llmStatus?.provider ?? "ollama"})</h2>
+                      <p>Host runtime connectivity and bounded 16 GB RAM limits</p>
+                    </div>
+                    <span
+                      className={`status-badge ${llmReady ? "tone-success" : "tone-failure"}`}
+                    >
+                      {llmReady ? "Model ready" : "Unavailable"}
+                    </span>
+                  </div>
+
+                  <div className="detail-body">
+                    {llmStatus?.error ? (
+                      <div className="detail-alert">{llmStatus.error}</div>
+                    ) : null}
+                    <div className="endpoint-box" style={{ borderLeft: 0, borderRadius: "6px" }}>
+                      <div className="endpoint-row">
+                        <span className="endpoint-label">Model</span>
+                        <span className="endpoint-value">{llmStatus?.model ?? "qwen2.5-coder:7b"}</span>
+                      </div>
+                      <div className="endpoint-row">
+                        <span className="endpoint-label">Base URL</span>
+                        <span className="endpoint-value">{llmStatus?.base_url ?? "—"}</span>
+                      </div>
+                      <div className="endpoint-row">
+                        <span className="endpoint-label">Context / Max tokens</span>
+                        <span className="endpoint-value">
+                          {llmStatus
+                            ? `num_ctx=${llmStatus.num_ctx} · max_tokens=${llmStatus.max_tokens}`
+                            : "—"}
+                        </span>
+                      </div>
+                      <div className="endpoint-row">
+                        <span className="endpoint-label">Timeouts / Temp</span>
+                        <span className="endpoint-value">
+                          {llmStatus
+                            ? `connect=${llmStatus.connect_timeout_seconds}s · request=${llmStatus.request_timeout_seconds}s · temp=${llmStatus.temperature}`
+                            : "—"}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="panel-card">
+                  <div className="panel-header">
+                    <div className="panel-title-group">
+                      <h2>LangGraph Agents</h2>
+                      <p>
+                        Prompt version: {agentsStatus?.prompt_version ?? "—"} · Auto-run:{" "}
+                        {agentsStatus?.auto_run_enabled ? "enabled" : "disabled"}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="detail-body">
+                    <div>
+                      <h4 className="events-section-title">Registered specialist agents</h4>
+                      <div className="event-tags" style={{ marginTop: "6px" }}>
+                        {(agentsStatus?.registered_agents ?? []).map((ag) => (
+                          <span key={ag} className="event-category">
+                            {ag}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <h4 className="events-section-title">Allowlisted read-only tools</h4>
+                      <div className="event-tags" style={{ marginTop: "6px" }}>
+                        {(agentsStatus?.read_only_tools ?? []).map((tool) => (
+                          <span key={tool} className="event-tag">
+                            {tool}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <h4 className="events-section-title">Investigations by state</h4>
+                      <div className="event-tags" style={{ marginTop: "6px" }}>
+                        {Object.entries(agentsStatus?.state_counts ?? {}).length > 0 ? (
+                          Object.entries(agentsStatus?.state_counts ?? {}).map(([st, cnt]) => (
+                            <span key={st} className={`status-badge ${investigationStateTone(st)}`}>
+                              {st}: {cnt}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="event-tag">No investigations yet</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {benchmark ? (
+                <section className="benchmark-panel" aria-label="JEV labeled fixture benchmark">
+                  <div className="panel-header">
+                    <div className="panel-title-group">
+                      <h2>JEV Labeled Fixture Benchmark ({benchmark.provider})</h2>
+                      <p>
+                        Thresholds: high &ge; {benchmark.high_threshold.toFixed(2)}, medium &ge;{" "}
+                        {benchmark.medium_threshold.toFixed(2)}
+                      </p>
+                    </div>
+                    <div className="benchmark-summary">
+                      <span className="status-badge tone-success">
+                        {benchmark.passed_cases}/{benchmark.total_cases} passed
+                      </span>
+                      <span>Cat acc: {Math.round(benchmark.category_accuracy * 100)}%</span>
+                      <span>Route acc: {Math.round(benchmark.route_accuracy * 100)}%</span>
+                    </div>
+                  </div>
+                  <table className="benchmark-table">
+                    <thead>
+                      <tr>
+                        <th>Case</th>
+                        <th>Expected Category</th>
+                        <th>Actual Category</th>
+                        <th>Expected Route</th>
+                        <th>Actual Route</th>
+                        <th>Confidence</th>
+                        <th>Result</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {benchmark.results.map((r) => (
+                        <tr key={r.case_id}>
+                          <td>{r.case_id}</td>
+                          <td>{r.expected_category}</td>
+                          <td>{r.actual_category}</td>
+                          <td>{r.expected_route}</td>
+                          <td>{r.actual_route}</td>
+                          <td>{Math.round(r.confidence * 100)}%</td>
+                          <td>
+                            <span
+                              className={`status-badge ${r.passed ? "tone-success" : "tone-failure"}`}
+                            >
+                              {r.passed ? "pass" : "fail"}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </section>
+              ) : null}
+            </>
           ) : (
             <>
               <section className="page-header">
                 <div>
                   <div className="eyebrow">
                     <span className="eyebrow-pip" aria-hidden="true" />
-                    JEV classification &amp; policy routing
+                    LangGraph root cause engine
                   </div>
                   <h1>Investigations queue</h1>
                   <p className="page-subtitle">
-                    Failures classified by JEV and routed deterministically across category,
-                    general, and human triage paths.
+                    Failures routed by JEV into multi-agent root-cause diagnosis or human triage.
                   </p>
                 </div>
 
@@ -1792,7 +2452,7 @@ export default function Home() {
                 <div className="panel-header">
                   <div className="panel-title-group">
                     <h2>Routed failures ({filteredInvestigations.length})</h2>
-                    <p>Click any investigation row to inspect the classification &amp; logs</p>
+                    <p>Click any investigation row to view agent findings, proposals &amp; logs</p>
                   </div>
 
                   <div className="filter-tabs" role="group" aria-label="Filter by deterministic route">
@@ -1820,7 +2480,7 @@ export default function Home() {
                   <span>Category &amp; ID</span>
                   <span>Deterministic route</span>
                   <span>Confidence</span>
-                  <span>State &amp; Updated</span>
+                  <span>AI Investigation State</span>
                 </div>
 
                 {filteredInvestigations.length === 0 ? (
@@ -1848,10 +2508,17 @@ export default function Home() {
                           <span className={`status-badge ${routeTone(inv.route)}`}>{inv.route}</span>
                         </div>
                         <div className="run-stage-meta">
-                          <strong>{Math.round(inv.confidence * 100)}%</strong>
+                          <strong>
+                            {Math.round((inv.root_cause_confidence ?? inv.confidence) * 100)}%
+                          </strong>
+                          <span className="run-stage-sub">
+                            {inv.root_cause ? (inv.is_confirmed ? "Confirmed" : "Hypothesis") : "JEV"}
+                          </span>
                         </div>
                         <div className="run-stage-meta">
-                          <span className="status-badge tone-info">{inv.state}</span>
+                          <span className={`status-badge ${investigationStateTone(inv.state)}`}>
+                            {inv.state}
+                          </span>
                           <span className="run-stage-sub">
                             {formatRelativeTime(inv.updated_at)}
                           </span>

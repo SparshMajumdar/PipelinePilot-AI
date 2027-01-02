@@ -9,3 +9,5 @@
 - Require a human decision before draft PR creation where write access is involved; never auto-merge or deploy.
 - Record tool calls, approvals, and state transitions in an auditable history.
 - Scope tokens, redact sensitive output, and define retention for logs and investigation data.
+- System prompts live in backend source (`apps/backend/app/agents/prompts/`) and cannot be edited or submitted by users; there is no user-facing chatbot or arbitrary prompt input.
+- Note on current auth boundary: Phase 8 user authentication/RBAC is not yet implemented; do not expose Phase 1–5 API endpoints publicly without placing them behind authenticated reverse-proxy/RBAC controls.
